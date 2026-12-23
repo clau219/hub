@@ -50,14 +50,16 @@ export function casaDaAcomodacao(acomodacao: string | null, props: { id: string;
   return p?.id || null;
 }
 
-const GENERICOS = /^(h[óo]spede( \(stays\)| airbnb)?|reserved|reserva|not available)$/i;
-const CANAL_ORIGEM: Record<string, string> = { airbnb: 'airbnb', booking: 'booking', 'booking.com': 'booking' };
+const GENERICOS = /^(h[óo]spede( \(stays\)| airbnb)?|reserved|reserva|not available|a conferir \(stays\))$/i;
+// A Stays escreve "API airbnb" nas reservas que entram pela conexão direta
+const nomeCanal = (c: string | null) => { const t = (c || '').replace(/^API\s+/i, '').trim(); return t ? t[0].toUpperCase() + t.slice(1) : null; };
+const origemDoCanal = (c: string | null) => { const t = semAcento(nomeCanal(c) || ''); return /^airbnb/.test(t) ? 'airbnb' : /^booking/.test(t) ? 'booking' : null; };
 const CANCELADO = /cancel|delet|exclu/i;
 
 // Linha das notas que o e-mail mantém (troca a anterior, não acumula)
 const LINHA = 'E-mail Stays: ';
 function notasCom(notas: string | null, e: any) {
-  const partes = [e.canal ? `canal ${e.canal}` : 'reserva manual', e.pessoas ? `${e.pessoas} hóspede${e.pessoas > 1 ? 's' : ''}` : null,
+  const partes = [e.canal ? `canal ${nomeCanal(e.canal)}` : 'reserva manual', e.pessoas ? `${e.pessoas} hóspede${e.pessoas > 1 ? 's' : ''}` : null,
     e.contatos ? `contato ${e.contatos}` : null, e.comissao ? `comissão do canal R$ ${Number(e.comissao).toFixed(2).replace('.', ',')}` : null].filter(Boolean);
   const outras = String(notas || '').split('\n').filter(l => l && !l.startsWith(LINHA));
   if (e.codigo && !outras.some(l => l.includes(`Stays ${e.codigo}`))) outras.unshift(`Stays ${e.codigo}`);
@@ -69,19 +71,33 @@ export async function aplicarEmailsStays(sb: any) {
   // Pendente = aplicado_em vazio (e-mail novo ou atualizado zera; reserva ainda não encontrada continua vazio)
   const { data: pend } = await sb.from('stays_emails').select('*').is('aplicado_em', null).order('recebido_em').limit(200);
   let aplicados = 0;
-  for (const e of pend || []) {
+  // Pedido de reserva: a Stays cria um registro provisório e, quando confirma, troca por outro (código e uid novos).
+  // O e-mail já aplicado no provisório (que saiu do calendário e foi cancelado) procura de novo o registro que vale.
+  const { data: feitos } = await sb.from('stays_emails').select('*').gte('checkout', new Date(Date.now() - 3 * 3600e3).toISOString().slice(0, 10));
+  const orfaos: any[] = [];
+  for (const e of feitos || []) {
+    if (!e.aplicado_em || !e.booking_id || CANCELADO.test(e.status || '')) continue;
+    const { data: b } = await sb.from('bookings').select('id,status').eq('id', e.booking_id).maybeSingle();
+    if (!b || b.status === 'cancelada') orfaos.push(e);
+  }
+  for (const e of [...(pend || []), ...orfaos]) {
+    const cancelado = CANCELADO.test(e.status || ''), orfao = orfaos.includes(e);
     let b: any = null;
     if (e.booking_id) b = (await sb.from('bookings').select('*').eq('id', e.booking_id).maybeSingle()).data;
+    if (!cancelado && b?.status === 'cancelada') b = null;
     if (!b) {
       const { data: porCod } = await sb.from('bookings').select('*').ilike('notas', `%Stays ${e.codigo}%`);
-      b = (porCod || []).find((x: any) => x.uid_externo) || null;
+      const deCal = (porCod || []).filter((x: any) => x.uid_externo);
+      b = deCal.find((x: any) => x.status !== 'cancelada') || (orfao ? null : deCal[0]) || null;
     }
-    if (!b && e.casa && e.checkin && e.checkout) {
+    // Aviso de cancelamento só vale para o próprio código: nas mesmas datas já pode haver outra reserva
+    if (!b && !cancelado && e.casa && e.checkin && e.checkout) {
       const { data: iguais } = await sb.from('bookings').select('*').eq('property_id', e.casa).eq('checkin', e.checkin).eq('checkout', e.checkout).neq('status', 'cancelada');
       const deCal = (iguais || []).filter((x: any) => x.uid_externo);
       if (deCal.length === 1) b = deCal[0];
     }
     if (!b) {
+      if (orfao) continue;
       // Estadia que já passou há mais de 30 dias e nunca apareceu no Hub: para de procurar
       if (e.checkout && Date.parse(e.checkout) < Date.now() - 30 * 864e5) await sb.from('stays_emails').update({ aplicado_em: new Date().toISOString() }).eq('codigo', e.codigo);
       continue;
@@ -91,11 +107,13 @@ export async function aplicarEmailsStays(sb: any) {
     // Taxa do canal (comissão do Airbnb...) acompanha o valor total que veio do e-mail; a digitada à mão fica
     if (e.comissao != null && (b.taxa_canal == null || b.taxa_canal === '' || 'valor' in patch) && Number(b.taxa_canal) !== Number(e.comissao)) patch.taxa_canal = e.comissao;
     if (e.hospede && (!b.hospede || GENERICOS.test(String(b.hospede).trim()) || b.hospede === e.hospede_aplicado) && b.hospede !== e.hospede) patch.hospede = e.hospede;
-    const origem = CANAL_ORIGEM[semAcento(e.canal || '')];
+    const origem = origemDoCanal(e.canal);
     if (origem && b.origem === 'outro') patch.origem = origem;
     const notas = notasCom(b.notas, e);
     if (notas !== b.notas) patch.notas = notas;
-    if (e.status && CANCELADO.test(e.status) && b.uid_externo && b.status !== 'cancelada') patch.status = 'cancelada';
+    if (cancelado && b.uid_externo && b.status !== 'cancelada') patch.status = 'cancelada';
+    // O calendário da Stays não diz mais o que é reserva; o e-mail diz
+    if (/^(reserv|confirm)/i.test(e.status || '') && b.uid_externo && b.status === 'bloqueio') patch.status = 'confirmada';
     if (Object.keys(patch).length) { await sb.from('bookings').update(patch).eq('id', b.id); aplicados++; }
     await sb.from('stays_emails').update({ booking_id: b.id, aplicado_em: new Date().toISOString(),
       valor_aplicado: 'valor' in patch ? patch.valor : (Number(b.valor) === Number(e.valor) ? e.valor : e.valor_aplicado ?? null),
