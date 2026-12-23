@@ -208,6 +208,22 @@ describe('Stays → reservas (link de exportação do anúncio)', () => {
     assert.deepEqual([b['fs:aaa2'].checkin, b['fs:aaa2'].checkout, b['fs:aaa2'].status, b['fs:aaa2'].hospede, b['fs:aaa2'].notas],
       ['2026-11-01', '2026-11-10', 'bloqueio', null, 'Stays QW01J\nREFORMA']);
   });
+  test('"Not available" em tudo: o que já está no Hub mantém o status; o novo entra "A conferir"; anotação continua bloqueio', async () => {
+    const b = (id, uid, extra) => ({ id, uid_externo: uid, property_id: 'QS39', checkin: '2026-10-25', checkout: '2026-10-28', origem: 'airbnb', hospede: 'Marina', valor: 1800, ...extra });
+    novoBanco(comCron({ calendar_sources: [FS], bookings: [
+      b('r1', 'fs:aaa1', { status: 'confirmada' }),
+      b('r2', 'fs:aaa2', { status: 'bloqueio', checkin: '2026-11-01', checkout: '2026-11-10', hospede: null }),
+      b('r3', 'fs:aaa3', { status: 'cancelada', checkin: '2026-11-12', checkout: '2026-11-14', notas: 'Tel. final 1\nhttps://www.airbnb.com/hosting/reservations/details/HM1' }),
+    ] }));
+    const NA = 'Not available';
+    await lerStays(cal(ev('aaa1', '20261025T140000Z', '20261029T100000Z', NA), ev('aaa2', '20261101T140000Z', '20261110T100000Z', NA, 'QW01J'),
+      ev('aaa3', '20261112T140000Z', '20261114T100000Z', NA, 'QX01J'), ev('aaa4', '20261201T140000Z', '20261203T100000Z', NA, 'QY01J'), ev('aaa5', '20261210T140000Z', '20261212T100000Z', 'REFORMA', 'QZ01J')));
+    const t = uid => banco().t('bookings').find(x => x.uid_externo === uid);
+    assert.deepEqual(['fs:aaa1', 'fs:aaa2', 'fs:aaa3', 'fs:aaa4', 'fs:aaa5'].map(u => t(u).status), ['confirmada', 'bloqueio', 'confirmada', 'bloqueio', 'bloqueio']);
+    assert.equal(t('fs:aaa1').checkout, '2026-10-29');
+    assert.deepEqual([t('fs:aaa4').hospede, t('fs:aaa4').notas], ['A conferir (Stays)', 'Stays QY01J']);
+    assert.deepEqual([t('fs:aaa5').hospede, t('fs:aaa5').notas], [null, 'Stays QZ01J\nREFORMA']);
+  });
   test('com link da Stays, o iCal do Airbnb da mesma casa não é lido; a reserva que veio dele passa para a Stays sem perder nome e valor', async () => {
     novoBanco(comCron({ calendar_sources: [FONTES[0], FS], bookings: [
       { id: 'b1', uid_externo: 'fa:res1@airbnb.com', property_id: 'QS39', checkin: '2026-10-25', checkout: '2026-10-28', status: 'confirmada', origem: 'airbnb', hospede: 'Marina', valor: 1800 },

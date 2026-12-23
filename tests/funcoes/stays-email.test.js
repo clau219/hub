@@ -71,6 +71,30 @@ describe('stays-email', () => {
     await enviar([msg('m1'), msg('m2', { status: 'cancelado' }, '2026-10-19T12:05:00Z')]);
     assert.equal(bk('b1').status, 'cancelada');
   });
+  test('"API airbnb" vira origem airbnb, e o e-mail transforma em reserva o que o calendário trouxe como "A conferir"', async () => {
+    base([{ id: 'b1', property_id: 'QS39', checkin: '2027-06-08', checkout: '2027-06-09', status: 'bloqueio', origem: 'outro', hospede: 'A conferir (Stays)', valor: null, uid_externo: 'fs:y', notas: 'Stays YY01J' }]);
+    await enviar([msg('m1', { nome: 'Vivian', canal: 'API airbnb' })]);
+    assert.deepEqual([bk('b1').status, bk('b1').hospede, bk('b1').origem, bk('b1').valor], ['confirmada', 'Vivian', 'airbnb', 1280]);
+    assert.match(bk('b1').notas, /canal Airbnb/);
+  });
+  test('registro provisório trocado pelo definitivo: nome e valor passam para o que vale', async () => {
+    base([{ id: 'p1', property_id: 'QS39', checkin: '2027-06-08', checkout: '2027-06-09', status: 'bloqueio', origem: 'outro', hospede: 'A conferir (Stays)', valor: null, uid_externo: 'fs:prov', notas: 'Stays YY00J' }]);
+    await enviar([msg('m1')]);
+    assert.equal(bk('p1').hospede, 'TESTE HUB');
+    bk('p1').status = 'cancelada'; // a leitura do calendário tirou o provisório e trouxe o definitivo
+    const rodar = () => fn(pedido('/stays-email', { corpo: {}, auth: 'cron' }));
+    await rodar(); // definitivo ainda não chegou: o cancelado não volta
+    assert.equal(bk('p1').status, 'cancelada');
+    banco().t('bookings').push({ id: 'd1', property_id: 'QS39', checkin: '2027-06-08', checkout: '2027-06-09', status: 'bloqueio', origem: 'outro', hospede: 'A conferir (Stays)', valor: null, uid_externo: 'fs:def', notas: 'Stays YY01J' });
+    await rodar();
+    assert.deepEqual([bk('d1').status, bk('d1').hospede, bk('d1').valor, linha('YY01J').booking_id], ['confirmada', 'TESTE HUB', 1280, 'd1']);
+    assert.equal(bk('p1').status, 'cancelada');
+  });
+  test('cancelamento de um código não derruba outra reserva nas mesmas datas', async () => {
+    base([{ id: 'b1', property_id: 'QS39', checkin: '2027-06-08', checkout: '2027-06-09', status: 'confirmada', origem: 'airbnb', hospede: 'Nova', valor: 900, uid_externo: 'fs:n', notas: 'Stays YY02J' }]);
+    await enviar([msg('m1', { cod: 'YY01J', status: 'cancelado' })]);
+    assert.equal(bk('b1').status, 'confirmada');
+  });
   test('e-mail que não é aviso de reserva da Stays é ignorado mas confirmado (o script não reenvia)', async () => {
     base();
     const { corpo: r } = await enviar([{ id: 'x1', assunto: 'Promoção da Stays', corpo: 'Conheça o novo app' }]);

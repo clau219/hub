@@ -119,6 +119,11 @@ Deno.serve(async req => {
 // Cada VEVENT vem com horário (entrada 14h, saída 10h, em UTC) e a descrição traz "ID: RG01J" (código da Stays) e
 // "IURL: <link>" quando o bloqueio veio de um iCal importado na Stays. Reserva vem com SUMMARY vazio (sem nome nem canal);
 // bloqueio manual vem com a anotação no SUMMARY; "fake_blocked" é tempo de preparação ou o fim da janela de venda.
+// Desde dezembro/2026 a Stays manda SUMMARY "Not available" em TUDO (reserva e bloqueio): esse texto não diz nada.
+// Então a reserva que já está no Hub mantém o status, e a nova entra como "A conferir (Stays)" (bloqueio) até o e-mail
+// da Stays confirmar que é reserva (_shared/stays-email.ts).
+const SEM_SENTIDO = /^(not available|unavailable|indispon[ií]vel)$/i;
+const temReserva = (b: any) => /airbnb\.com\/hosting\/reservations|^E-mail Stays: /m.test(String(b.notas || ''));
 function ehStays(f: any) { return f.tipo === 'stays' || /\.stays\.net\/apartment\/[^/]+\/ical/i.test(String(f.url || '')); }
 const alemDaJanela = (hoje: string) => new Date(Date.parse(hoje + 'T12:00:00Z') + 380 * 864e5).toISOString().slice(0, 10);
 const diaLocal = (iso: string) => iso.length === 10 ? iso : new Date(Date.parse(iso) - BR).toISOString().slice(0, 10);
@@ -126,11 +131,14 @@ const diaLocal = (iso: string) => iso.length === 10 ? iso : new Date(Date.parse(
 async function sincStays(sb: any, f: any, evs: IcsEvent[], hoje: string, vazio: boolean, fontesAirbnb: string[]) {
   const vistos: string[] = [], avisos: string[] = [];
   const rows = [];
+  const incertos = new Set<string>(); // uids sem como saber pelo calendário se é reserva ou bloqueio
   const codigos: Record<string, string> = {}; // uid → código da Stays (WU01J), para os avisos
   const datasNaStays = new Set<string>(); // "checkin|checkout" de tudo que a Stays tem nesta casa (para a conferência)
   for (const e of evs) {
-    const nota = (e.summary || '').trim();
+    let nota = (e.summary || '').trim();
     if (/^fake_blocked$/i.test(nota)) continue;
+    const incerto = SEM_SENTIDO.test(nota);
+    if (incerto) nota = '';
     if (e.end) datasNaStays.add(`${diaLocal(e.start)}|${diaLocal(e.end)}`);
     // Eco: bloqueio que a Stays criou a partir de um iCal importado (o feed "diretas" do próprio Hub). Já existe no Hub.
     if ((e.description || '').match(/^IURL:[ \t]*(\S+)/m) || /\(Hub\)\s*$/.test(nota)) continue;
@@ -142,9 +150,10 @@ async function sincStays(sb: any, f: any, evs: IcsEvent[], hoje: string, vazio: 
     const codigo = (e.description || '').match(/^ID:[ \t]*(\S+)/m)?.[1];
     const uid = `${f.id}:${e.uid}`; vistos.push(uid);
     if (codigo) codigos[uid] = codigo;
+    if (incerto) incertos.add(uid);
     rows.push({
       property_id: f.property_id, checkin, checkout, uid_externo: uid, origem: 'outro',
-      status: nota ? 'bloqueio' : 'confirmada', hospede: nota ? null : 'Hóspede (Stays)',
+      status: nota || incerto ? 'bloqueio' : 'confirmada', hospede: nota ? null : incerto ? 'A conferir (Stays)' : 'Hóspede (Stays)',
       notas: [codigo ? `Stays ${codigo}` : null, nota || null].filter(Boolean).join('\n') || null,
     });
   }
@@ -157,9 +166,9 @@ async function sincStays(sb: any, f: any, evs: IcsEvent[], hoje: string, vazio: 
   let ecosMudou = false;
   let casadas = 0;
   for (const row of rows) {
-    const { data: iguais } = await sb.from('bookings').select('id,uid_externo').eq('property_id', row.property_id)
+    const { data: iguais } = await sb.from('bookings').select('id,uid_externo,status').eq('property_id', row.property_id)
       .eq('checkin', row.checkin).eq('checkout', row.checkout).neq('status', 'cancelada');
-    const { data: ex } = await sb.from('bookings').select('id,status').eq('uid_externo', row.uid_externo).maybeSingle();
+    const { data: ex } = await sb.from('bookings').select('id,status,notas').eq('uid_externo', row.uid_externo).maybeSingle();
     // Reserva feita no próprio Hub (direta) que você também bloqueou na Stays: já existe aqui, não duplica
     // (e o espelho dela que veio do Airbnb sai junto com as outras sobras, abaixo)
     const direta = (iguais || []).find((b: any) => !b.uid_externo);
@@ -171,10 +180,13 @@ async function sincStays(sb: any, f: any, evs: IcsEvent[], hoje: string, vazio: 
       if (ex && ex.status !== 'cancelada') await sb.from('bookings').update({ status: 'cancelada' }).eq('id', ex.id);
       continue;
     }
-    if (ex) { await sb.from('bookings').update({ checkin: row.checkin, checkout: row.checkout, status: row.status }).eq('id', ex.id); continue; }
+    if (ex) {
+      const status = !incertos.has(row.uid_externo) ? row.status : ex.status !== 'cancelada' ? ex.status : temReserva(ex) ? 'confirmada' : 'bloqueio';
+      await sb.from('bookings').update({ checkin: row.checkin, checkout: row.checkout, status }).eq('id', ex.id); continue;
+    }
     // A mesma estadia que já veio pelo iCal do Airbnb (com nome, valor e etapas digitados no Hub): passa a ser desta fonte
     const doAirbnb = (iguais || []).find((b: any) => fontesAirbnb.some(id => String(b.uid_externo || '').startsWith(`${id}:`)));
-    if (doAirbnb) { await sb.from('bookings').update({ uid_externo: row.uid_externo, status: row.status }).eq('id', doAirbnb.id); casadas++; continue; }
+    if (doAirbnb) { await sb.from('bookings').update({ uid_externo: row.uid_externo, status: incertos.has(row.uid_externo) ? doAirbnb.status : row.status }).eq('id', doAirbnb.id); casadas++; continue; }
     await sb.from('bookings').insert(row);
   }
   // reservas e bloqueios futuros desta fonte que sumiram do feed = cancelados
