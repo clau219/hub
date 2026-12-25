@@ -3,6 +3,7 @@ import { h, today, addDays, fmtDate, weekdayShort, brl, diffDays, relDate } from
 import { bookingForm, modal, toast, confirmInline, closeModal } from './ui.js';
 import * as db from './db.js';
 import { relatoriosForm } from './v-relatorio.js';
+import { contratoForm, montarLista } from './v-contrato.js';
 import { progresso, acompanhada, prazo, alternar, parseHospedes, hospedesTxt, juntarHospedes, parseVeiculos, veiculosTxt, juntarVeiculos, emailPortaria } from './hospedagem.js';
 
 const ATRAS = 30; // dias passados no começo do Gantt
@@ -22,6 +23,7 @@ export function render(el) {
   <div class="view-head">
     <h1>Aluguéis</h1>
     <button class="btn" id="abRelatorio">Relatórios dos donos</button>
+    <button class="btn" id="abContrato">Contrato</button>
     <button class="btn" id="abPortaria">E-mail da portaria</button>
     <button class="btn" id="abQuote">Consultar Airbnb</button>
     <button class="btn primary" id="bkNew">Nova reserva</button>
@@ -40,6 +42,7 @@ export function render(el) {
     }).join('')}
     <div class="occ-legend"><span><i class="cell air"></i>Airbnb</span><span><i class="cell dir"></i>Direto</span><span><i class="cell blk"></i>Bloqueio</span></div>
   </div>
+  <section class="block" id="ctBloco" hidden></section>
   <div class="cols">
     <section class="block col-main">
       <h2>Próximas reservas</h2>
@@ -65,6 +68,8 @@ export function render(el) {
   el.querySelector('#bkNew').onclick = () => bookingForm();
   el.querySelector('#abQuote').onclick = () => consultaAirbnb();
   el.querySelector('#abPortaria').onclick = () => portariaForm();
+  el.querySelector('#abContrato').onclick = () => contratoForm();
+  montarLista(el.querySelector('#ctBloco'));
   el.querySelector('#abRelatorio').onclick = () => relatoriosForm();
   el.querySelectorAll('[data-bk]').forEach(b => b.onclick = () => bookingForm(S.bookings.find(x => x.id === b.dataset.bk)));
 }
