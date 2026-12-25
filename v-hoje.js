@@ -111,6 +111,7 @@ export function render(el) {
     </div>
     <div class="hero-stats">${stats.map(([c, n, l, alvo]) => `<button class="stat ${c}" data-ir="${alvo}"><b>${n}</b><span>${l}</span></button>`).join('')}</div>
   </section>
+  <a class="banner ideias-aviso" id="ideiasAviso" href="#/ideias" hidden></a>
   ${ribbon(doDia)}
   <div class="cols">
     <div class="col-main">
