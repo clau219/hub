@@ -10,7 +10,7 @@ export async function enviarZapi(to: string, body: string, { digitando = 3 } = {
     body: JSON.stringify({ phone: to, message: body, ...(digitando ? { delayTyping: digitando } : {}) }),
   });
   const j = await r.json().catch(() => ({}));
-  if (!r.ok || !(j.messageId || j.id)) { console.error('envio Z-API', r.status, JSON.stringify(j)); return null; }
+  if (!r.ok || !(j.messageId || j.id)) { erroEnvio = `a Z-API recusou (${String(j?.error || j?.message || r.status).slice(0, 160)})`; console.error('envio Z-API', r.status, JSON.stringify(j)); return null; }
   return { wamid: (j.messageId || j.id) as string };
 }
 
@@ -22,18 +22,33 @@ export const canalWa = (): 'meta' | 'zapi' => {
 };
 const GRAPH = () => `https://graph.facebook.com/${Deno.env.get('WA_GRAPH_VERSION') || 'v25.0'}`;
 
+// Último motivo de recusa no envio, para gravar na conversa e avisar o Claudio (antes ficava só no log do servidor)
+let erroEnvio = '';
+export const ultimoErroEnvio = () => erroEnvio;
+export function traduzirErroMeta(status: number, err: any): string {
+  const c = +err?.code || 0;
+  const dica = c === 190 ? 'o token de acesso venceu ou foi revogado'
+    : c === 131042 ? 'há um problema na forma de pagamento da conta do WhatsApp'
+    : c === 131031 || c === 368 ? 'a conta do WhatsApp foi bloqueada ou restringida'
+    : c === 131047 ? 'passaram 24 h desde a última mensagem do cliente'
+    : c === 133010 ? 'o número não está registrado na API'
+    : c === 3 || c === 10 || c === 131005 || (c >= 200 && c <= 299) ? 'o app está sem permissão para enviar'
+    : status >= 500 ? 'a Meta está fora do ar' : 'a Meta recusou o envio';
+  return `${dica} (erro ${c || status}${err?.message ? `: ${String(err.message).slice(0, 160)}` : ''})`;
+}
+
 // Envia texto pela API oficial (WA_TOKEN + WA_PHONE_ID, ou o número que veio no webhook). Fora da janela de 24 h
 // depois da última mensagem da pessoa a Meta recusa texto livre: devolve null e o motivo vai para o log.
 export async function enviarMeta(to: string, body: string, phoneIdWebhook?: string) {
   const phoneId = Deno.env.get('WA_PHONE_ID') || phoneIdWebhook;
   const token = Deno.env.get('WA_TOKEN');
-  if (!phoneId || !token) { console.error('WA_TOKEN/WA_PHONE_ID ausentes'); return null; }
+  if (!phoneId || !token) { erroEnvio = 'faltam WA_TOKEN ou WA_PHONE_ID no Supabase'; console.error('WA_TOKEN/WA_PHONE_ID ausentes'); return null; }
   const r = await fetch(`${GRAPH()}/${phoneId}/messages`, {
     method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ messaging_product: 'whatsapp', recipient_type: 'individual', to, type: 'text', text: { preview_url: false, body } }),
   });
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) { console.error('envio WhatsApp', r.status, JSON.stringify(j)); return null; }
+  if (!r.ok) { erroEnvio = traduzirErroMeta(r.status, j?.error); console.error('envio WhatsApp', r.status, JSON.stringify(j)); return null; }
   return { wamid: j.messages?.[0]?.id as string };
 }
 

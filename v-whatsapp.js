@@ -379,9 +379,12 @@ function pronta(tipo, conv) {
     const chave = `Chave Pix: ${g.pix_chave.trim()}${g.pix_nome?.trim() ? ` (${g.pix_nome.trim()})` : ''}`;
     const d = conv.deal;
     const pct = +g.sinal_pct || 50;
+    if (!d?.valor && pct >= 100) return { texto: `Para confirmar a reserva, o pagamento é do valor total.\n${chave}\nAssim que fizer, me manda o comprovante, por favor.` };
     if (!d?.valor) return { texto: `Para garantir a reserva, o sinal é de ${pct}% do total.\n${chave}\nAssim que fizer, me manda o comprovante, por favor.` };
     const sinal = Math.max(0, d.valor * pct / 100 - recebido(d));
+    if (!sinal && pct >= 100) return { texto: `O pagamento da reserva já está completo ✅ (${reais(d.valor)}).` };
     if (!sinal) return { texto: `O sinal já está pago ✅ Falta ${reais(saldoDeal(d))} do total de ${reais(d.valor)}.\n${chave}` };
+    if (pct >= 100) return { texto: `Para confirmar a reserva, o pagamento é de ${reais(sinal)}.\n${chave}\nAssim que fizer, me manda o comprovante, por favor.` };
     return { texto: `Para garantir a reserva, o sinal é de ${reais(sinal)} (${pct}% do total de ${reais(d.valor)}).\n${chave}\nAssim que fizer, me manda o comprovante, por favor.` };
   }
   if (tipo === 'local') {

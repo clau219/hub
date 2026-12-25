@@ -31,7 +31,7 @@ import { createClient } from 'npm:@supabase/supabase-js@2.45.4';
 import Anthropic from 'npm:@anthropic-ai/sdk@0.134.0';
 import { zodOutputFormat } from 'npm:@anthropic-ai/sdk@0.134.0/helpers/zod';
 import { z } from 'npm:zod@4.6.7';
-import { enviarZapi, enviarMeta, canalWa, baixarMetaMidia, lerBase, baseTexto, campoAPreencher, avisarPush } from '../_shared/wa.ts';
+import { enviarZapi, enviarMeta, canalWa, baixarMetaMidia, lerBase, baseTexto, campoAPreencher, avisarPush, ultimoErroEnvio } from '../_shared/wa.ts';
 import { ehDono, processarDono } from '../_shared/dono.ts';
 
 const SB_URL = Deno.env.get('SUPABASE_URL')!;
@@ -183,7 +183,20 @@ async function processarEntrada(sb: SB, e: Entrada, { teste = false }) {
   // O que o robô decidiu fica gravado na mensagem (a aba WhatsApp mostra "por que não respondeu")
   const r: Record<string, any> = await decidir(sb, e, conversa, deal_id, msg!.id, teste);
   await sb.from('wa_messages').update({ extracao: { ...(r.extracao || {}), robo: r.respondeu ? 'respondeu' : r.motivo } }).eq('id', msg!.id);
+  if (!teste && String(r.motivo || '').startsWith(FALHA_ENVIO)) await avisarFalhaEnvio(sb, r.motivo).catch(err => console.error('aviso de falha', err));
   return r;
+}
+
+// O robô respondeu, mas a mensagem não saiu: avisa por push, no máximo a cada 6 h (de 22 a 25/12/2026 ficou parado sem aviso)
+const FALHA_ENVIO = 'falha ao enviar pelo WhatsApp';
+const REPETE_FALHA_H = 6;
+async function avisarFalhaEnvio(sb: SB, motivo: string) {
+  const { data } = await sb.from('app_config').select('value').eq('key', 'wa_falha_envio').maybeSingle();
+  let antes: any = null;
+  try { antes = JSON.parse(data?.value || 'null'); } catch { /* valor inválido: avisa de novo */ }
+  if (antes?.avisado_em && Date.now() - Date.parse(antes.avisado_em) < REPETE_FALHA_H * 3600e3) return;
+  await sb.from('app_config').upsert({ key: 'wa_falha_envio', value: JSON.stringify({ motivo, avisado_em: new Date().toISOString() }) }, { onConflict: 'key' });
+  await avisarPush(sb, { title: 'O robô do WhatsApp não está conseguindo enviar', body: `${motivo}. Responda os clientes pelo celular das casas até resolver.`, tag: 'wa-falha-envio', url: './#/whatsapp' });
 }
 
 async function decidir(sb: SB, e: Entrada, conversa: any, deal_id: string, msgId: string, teste: boolean) {
@@ -280,7 +293,7 @@ async function decidir(sb: SB, e: Entrada, conversa: any, deal_id: string, msgId
   if (texto === ultimaDoRobo(historico)?.texto) return { deal_id, respondeu: false, motivo: 'seria a mesma mensagem que o robô acabou de mandar: fica para você', extracao: x };
 
   const enviado = teste ? { wamid: `teste-out-${crypto.randomUUID()}` } : await enviar(e.wa_id, texto, e.phoneId);
-  if (!enviado) return { deal_id, respondeu: false, motivo: 'falha ao enviar pelo WhatsApp', extracao: x };
+  if (!enviado) return { deal_id, respondeu: false, motivo: `${FALHA_ENVIO}: ${ultimoErroEnvio()}`, extracao: x };
   await sb.from('wa_messages').insert({ wamid: enviado.wamid, wa_id: e.wa_id, deal_id, direcao: 'out', autor: 'robo', texto, cotacao: cot });
   if (cot && pedido) await sb.from('wa_contacts').update({ pedido: { ...pedido, cotado: chaveCotacao(pedido) } }).eq('wa_id', e.wa_id);
 
@@ -330,7 +343,7 @@ async function encaminhar(sb: SB, e: Entrada, deal_id: string, x: Extracao, q: s
     return { deal_id, respondeu: false, motivo: 'pergunta para você: o cliente já sabe que você vai confirmar', extracao: x, para_claudio: q };
   const texto = saudar(avisoConfirmar(), historico, e.nome);
   const enviado = teste ? { wamid: `teste-out-${crypto.randomUUID()}` } : await enviar(e.wa_id, texto, e.phoneId);
-  if (!enviado) return { deal_id, respondeu: false, motivo: 'falha ao enviar pelo WhatsApp', extracao: x, para_claudio: q };
+  if (!enviado) return { deal_id, respondeu: false, motivo: `${FALHA_ENVIO}: ${ultimoErroEnvio()}`, extracao: x, para_claudio: q };
   await sb.from('wa_messages').insert({ wamid: enviado.wamid, wa_id: e.wa_id, deal_id, direcao: 'out', autor: 'robo', texto });
   if (!teste) await avisar(sb, e, q);
   return { deal_id, respondeu: true, texto, extracao: x, para_claudio: q, teste };
@@ -472,7 +485,7 @@ async function responderRobo(sb: SB, e: Entrada, deal_id: string, texto: string,
   const campo = campoAPreencher(texto);
   if (campo) return { deal_id, respondeu: false, motivo: `texto com campo a preencher (${campo}): fica para você`, ...extra };
   const enviado = teste ? { wamid: `teste-out-${crypto.randomUUID()}` } : await enviar(e.wa_id, texto, e.phoneId);
-  if (!enviado) return { deal_id, respondeu: false, motivo: 'falha ao enviar pelo WhatsApp', ...extra };
+  if (!enviado) return { deal_id, respondeu: false, motivo: `${FALHA_ENVIO}: ${ultimoErroEnvio()}`, ...extra };
   await sb.from('wa_messages').insert({ wamid: enviado.wamid, wa_id: e.wa_id, deal_id, direcao: 'out', autor: 'robo', texto });
   return { deal_id, respondeu: true, texto, teste, ...extra };
 }
@@ -529,12 +542,12 @@ async function reservar(sb: SB, e: Entrada, conversa: any, deal_id: string, x: E
   const sinal: Sinal = { casa: pedido.casa, nome: nomeCasa, checkin: datas.checkin, checkout: datas.checkout, hospedes: pedido.hospedes!, ...(pedido.pets ? { pets: pedido.pets } : {}), total: c.total, valor: centavos(c.total * pct / 100), pct, desde: new Date().toISOString() };
   await sb.from('wa_contacts').update({ pedido: { ...pedido, sinal } }).eq('wa_id', e.wa_id);
   const texto = saudar(`Ótimo! Para reservar a ${nomeCasa} de ${diaDm(datas.checkin)}, a ${diaDm(datas.checkout)}, para ${quem(sinal.hospedes, sinal.pets)}, o total é ${moeda(sinal.total)}.\n` +
-    (integral ? `Como a entrada é em menos de ${PRAZO_INTEGRAL} dias, o pagamento é integral: ${moeda(sinal.valor)}, por Pix:\n` : `O sinal é de ${moeda(sinal.valor)} (${pct}%), por Pix:\n`) +
+    (integral ? `Como a entrada é em menos de ${PRAZO_INTEGRAL} dias, o pagamento é integral: ${moeda(sinal.valor)}, por Pix:\n` : pct >= 100 ? `Para confirmar, o pagamento é do valor total, por Pix:\n` : `O sinal é de ${moeda(sinal.valor)} (${pct}%), por Pix:\n`) +
     `Chave: ${g.pix_chave.trim()}\nNome: ${g.pix_nome.trim()}\n` +
     `Depois é só me mandar o comprovante aqui (foto ou PDF) que eu confirmo a reserva.`, historico, e.nome);
   const r = await responderRobo(sb, e, deal_id, texto, teste, { extracao: x, sinal });
   if (r.respondeu) await sb.from('deals').update({ etapa: 'negociacao', valor: sinal.total, local: nomeCasa, data_evento: sinal.checkin,
-    proxima_acao: `Aguardando ${integral ? 'pagamento' : 'sinal'} de ${moeda(sinal.valor)}`, data_proxima_acao: addDays(hoje(), 1), updated_at: new Date().toISOString() }).eq('id', deal_id);
+    proxima_acao: `Aguardando ${pct >= 100 ? 'pagamento' : 'sinal'} de ${moeda(sinal.valor)}`, data_proxima_acao: addDays(hoje(), 1), updated_at: new Date().toISOString() }).eq('id', deal_id);
   return r;
 }
 
