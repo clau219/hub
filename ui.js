@@ -337,7 +337,7 @@ export function bookingForm(b = {}) {
     </div>
     ${checklistHtml(b)}
     <label>Notas<textarea name="notas" rows="2">${h(b.notas)}</textarea></label>`, {
-    extra: b.id ? `${b.status === 'confirmada' ? '<button type="button" class="btn" id="bvBk" title="Mensagem com localização, cofre, Wi-Fi e regras, para colar no chat do Airbnb ou no WhatsApp">Copiar boas-vindas</button>' : ''}<button type="button" class="btn danger" id="delBk">Excluir</button>` : '',
+    extra: b.id ? `${b.status === 'confirmada' ? '<button type="button" class="btn" id="bvBk" title="Mensagem com localização, cofre, Wi-Fi e regras, para colar no chat do Airbnb ou no WhatsApp">Copiar boas-vindas</button>' : ''}${b.status === 'confirmada' && b.origem === 'direto' && b.checkin >= today() ? '<button type="button" class="btn" id="ctBk">Contrato</button>' : ''}<button type="button" class="btn danger" id="delBk">Excluir</button>` : '',
     onSubmit: async f => {
       Object.assign(f, lerChecklist(f, b));
       if (f.checkout <= f.checkin) throw new Error('O check-out precisa ser depois do check-in.');
@@ -357,6 +357,7 @@ export function bookingForm(b = {}) {
       toast('Boas-vindas copiada: cole no chat do hóspede');
     } catch (e) { toast('Não foi possível copiar: ' + (e.message || e), 5000); }
   });
+  dlg().querySelector('#ctBk')?.addEventListener('click', async () => { const m = await import('./v-contrato.js'); closeModal(); m.contratoForm(b); });
   dlg().querySelector('#delBk')?.addEventListener('click', async ev => {
     if (!confirmInline(ev.target)) return;
     await del('bookings', b.id); closeModal(); toast('Reserva excluída');
