@@ -14,12 +14,13 @@ import * as financas from './v-financas.js';
 import * as ajustes from './v-ajustes.js';
 import * as whatsapp from './v-whatsapp.js';
 import * as pessoal from './v-pessoal.js';
+import * as ideias from './v-ideias.js';
 import * as paleta from './palette.js';
 
-const VIEWS = { hoje, pipeline, agenda, alugueis, tarefas, contatos, cripto, saude, financas, ajustes, whatsapp, pessoal };
+const VIEWS = { hoje, pipeline, agenda, alugueis, tarefas, contatos, cripto, saude, financas, ajustes, whatsapp, pessoal, ideias };
 const $ = s => document.querySelector(s);
 const route = () => (location.hash.replace(/^#\//, '') || 'hoje').split('?')[0];
-const NO_MAIS = ['alugueis', 'pessoal', 'whatsapp', 'tarefas', 'contatos', 'cripto', 'saude', 'financas', 'ajustes'];
+const NO_MAIS = ['ideias', 'alugueis', 'pessoal', 'whatsapp', 'tarefas', 'contatos', 'cripto', 'saude', 'financas', 'ajustes'];
 
 function render() {
   const r = VIEWS[route()] ? route() : 'hoje';
@@ -34,6 +35,7 @@ function render() {
   window.scrollTo(0, y);
   whatsapp.selo().catch(() => {});
   pessoal.selo().catch(() => {});
+  ideias.selo().catch(() => {});
 }
 
 async function start() {
