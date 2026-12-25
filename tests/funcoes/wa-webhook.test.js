@@ -808,6 +808,17 @@ describe('wa-webhook: nenhum campo a preencher sai para o cliente', () => {
   });
 });
 
+describe('wa-webhook: reserva com pagamento de 100%', () => {
+  test('sinal_pct 100: pede o valor total, sem falar em sinal', async () => {
+    novoBanco(DADOS({ app_config: [{ key: 'wa_base', value: JSON.stringify({ geral: { pix_chave: '12.345.678/0001-90', pix_nome: 'Claudio', sinal_pct: '100' } }) }] }));
+    responderIA(IA({ assunto: 'reservar', casa: 'QS40', checkin: '2026-11-17', checkout: '2026-11-20', hospedes: 4, datas_exatas: true }));
+    simular(/airbnb-quote/, COTACAO);
+    const { corpo } = await teste({ texto: 'Quero reservar a azul de 17 a 20/11 para 4' });
+    assert.match(corpo.texto, /o total é R\$ 1\.650\.\nPara confirmar, o pagamento é do valor total, por Pix:/);
+    assert.doesNotMatch(corpo.texto, /sinal/i);
+  });
+});
+
 describe('wa-webhook: envio real e ecos', () => {
   test('mensagem real: responde pela Cloud API com o token e o número do webhook', async () => {
     novoBanco(DADOS());
@@ -829,6 +840,19 @@ describe('wa-webhook: envio real e ecos', () => {
     await webhook(msgCliente('Qual o valor?'));
     assert.match(chamadasPara(/graph\.facebook\.com/)[0].url, /\/999\/messages$/);
     assert.equal(banco().t('wa_messages').filter(m => m.autor === 'robo').length, 0);
+  });
+  test('falha no envio: grava o motivo da Meta na conversa e avisa uma vez a cada 6 h', async () => {
+    novoBanco(DADOS());
+    responderIA(IA());
+    simular(/graph\.facebook\.com/, { status: 401, json: { error: { code: 190, message: 'Error validating access token' } } });
+    const avisos = () => banco().t('notifications_log').filter(n => n.tipo === 'wa-falha-envio');
+    const guardado = () => JSON.parse(banco().t('app_config').find(c => c.key === 'wa_falha_envio').value);
+    await webhook(msgCliente('Qual o valor?'));
+    assert.match(banco().t('wa_messages')[0].extracao.robo, /^falha ao enviar pelo WhatsApp: o token de acesso venceu ou foi revogado \(erro 190/);
+    assert.match(guardado().motivo, /erro 190/);
+    const n = avisos().length;
+    await webhook(msgCliente('Alguém aí?'));
+    assert.equal(avisos().length, n);
   });
   test('eco (você respondeu pelo app): registra, silencia o robô e muda a próxima ação', async () => {
     novoBanco(DADOS());

@@ -70,7 +70,7 @@ async function rascunho(sb: SB, c: any) {
     `Oportunidade: ${deal.titulo} (etapa ${deal.etapa})`,
     deal.local ? `Casa: ${deal.local}` : '', deal.data_evento ? `Entrada: ${deal.data_evento}` : '',
     deal.valor ? `Valor total combinado: R$ ${brl(deal.valor)}` : 'Valor total: ainda não definido',
-    deal.valor && pct ? `Sinal (${pct}%): R$ ${brl(deal.valor * pct / 100)}` : '',
+    deal.valor && pct ? (pct >= 100 ? 'Para reservar: pagamento do valor total' : `Sinal (${pct}%): R$ ${brl(deal.valor * pct / 100)}`) : '',
     recebido ? `Já recebido: R$ ${brl(recebido)}; falta R$ ${brl(Math.max(0, (deal.valor || 0) - recebido))}` : 'Nada recebido ainda',
   ].filter(Boolean).join('\n') : 'Sem oportunidade ligada a esta conversa.';
 
