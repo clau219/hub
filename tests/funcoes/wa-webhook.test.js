@@ -239,8 +239,8 @@ describe('wa-webhook: respostas automáticas', () => {
     simular('https://projeto.supabase.co/functions/v1/airbnb-quote', COTACAO);
     assert.equal((await teste({ texto: '17 a 20/11, 6 pessoas' })).corpo.texto, COTACAO.mensagem.replace('Olá!', 'Boa tarde, Ana!'));
   });
-  // A 2ª chamada à IA (com <consulta_airbnb>) escreve a resposta; a 1ª extrai os dados
-  const duasIAs = (extracao, redacao) => responderIA(p => (p.system.includes('<consulta_airbnb>') ? (typeof redacao === 'function' ? redacao(p) : redacao) : extracao));
+  // A 2ª chamada à IA (com <consulta>) escreve a resposta; a 1ª extrai os dados
+  const duasIAs = (extracao, redacao) => responderIA(p => (p.system.includes('<consulta>') ? (typeof redacao === 'function' ? redacao(p) : redacao) : extracao));
   const COT2 = { checkin: '2026-11-17', checkout: '2026-11-20', noites: 3, adultos: 6,
     casas: [{ id: 'QS40', nome: 'Casa Azul', status: 'livre', total: 1650, diaria: 550 }, { id: 'QS39', nome: 'Casa Frida', status: 'ocupada', alternativa: { checkin: '2026-11-21', checkout: '2026-11-24', total: 1500, diaria: 500 } }],
     mensagem: 'Olá! Para 17/11 a 20/11: Casa Azul livre' };
@@ -795,7 +795,7 @@ describe('wa-webhook: nenhum campo a preencher sai para o cliente', () => {
   });
   test('texto da IA com campo a preencher na resposta de valores: troca pela mensagem padrão da consulta', async () => {
     novoBanco(DADOS());
-    responderIA(p => (p.system.includes('<consulta_airbnb>') ? { texto: 'Oi, {nome}! A Casa Azul fica R$ 1.650.' } : IA({ checkin: '2026-11-17', checkout: '2026-11-20', hospedes: 6, datas_exatas: true })));
+    responderIA(p => (p.system.includes('<consulta>') ? { texto: 'Oi, {nome}! A Casa Azul fica R$ 1.650.' } : IA({ checkin: '2026-11-17', checkout: '2026-11-20', hospedes: 6, datas_exatas: true })));
     simular('https://projeto.supabase.co/functions/v1/airbnb-quote', COTACAO);
     assert.equal((await teste({ texto: '17 a 20/11, 6' })).corpo.texto, COTACAO.mensagem.replace('Olá!', 'Boa tarde, Ana!'));
   });

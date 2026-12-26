@@ -16,7 +16,8 @@ Deno.serve(async req => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors });
   const sb = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!);
   if (!(await autorizado(req, sb))) return json({ error: 'não autorizado' }, 401);
-  const { teste = false } = await req.json().catch(() => ({}));
+  const { teste = false, diagnostico = false, contas = [] } = await req.json().catch(() => ({}));
+  if (diagnostico) return json(await saudeMeta(contas));
 
   const avisos: { title: string; body: string; tag: string; url: string }[] = [];
   const conexao = await vigiarConexao(sb, avisos);
@@ -62,6 +63,37 @@ async function vigiarConexao(sb: SB, avisos: any[]) {
   }
   await gravarConfig(sb, 'zapi_status', novo);
   return novo;
+}
+
+// ---------- API oficial: o número pode enviar? ----------
+// POST {"diagnostico": true}: pergunta à Meta a situação do número, da conta e do token. Só leitura: não manda
+// mensagem a ninguém e nunca devolve o token.
+async function saudeMeta(extra: unknown) {
+  const token = Deno.env.get('WA_TOKEN'), numero = Deno.env.get('WA_PHONE_ID');
+  if (!token || !numero) return { erro: 'faltam WA_TOKEN ou WA_PHONE_ID' };
+  const base = `https://graph.facebook.com/${Deno.env.get('WA_GRAPH_VERSION') || 'v25.0'}`;
+  const ler = async (caminho: string) => {
+    try {
+      const r = await fetch(`${base}/${caminho}`, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(15000) });
+      const j = await r.json().catch(() => ({}));
+      return r.ok ? j : { status: r.status, erro: j?.error?.message, codigo: j?.error?.code, subcodigo: j?.error?.error_subcode };
+    } catch (e) { return { erro: (e as Error).message.replaceAll(token, '***') }; }
+  };
+  const [situacao, saude, acesso] = await Promise.all([
+    ler(`${numero}?fields=display_phone_number,verified_name,status,platform_type,account_mode,is_on_biz_app,quality_rating`),
+    ler(`${numero}?fields=health_status`),
+    ler(`debug_token?input_token=${encodeURIComponent(token)}`),
+  ]);
+  const d = acesso?.data;
+  // Contas do WhatsApp: a que a Meta diz estar por trás do número e as pedidas em {"contas": ["id"]}
+  const daSaude = (saude?.health_status?.entities || []).find((e: any) => e.entity_type === 'WABA')?.id;
+  const contas: Record<string, unknown> = {};
+  for (const id of [...new Set([daSaude, ...(Array.isArray(extra) ? extra : [])])].filter(x => /^\d{6,20}$/.test(String(x || ''))).slice(0, 3)) {
+    const [conta, numeros, apps] = await Promise.all([ler(`${id}?fields=id,name,timezone_id,account_review_status`), ler(`${id}/phone_numbers`), ler(`${id}/subscribed_apps`)]);
+    contas[id as string] = { conta, numeros, apps };
+  }
+  return { situacao, saude: saude?.health_status || saude, contas,
+    token: d ? { valido: d.is_valid, tipo: d.type, vence: d.expires_at, permissoes: d.scopes, detalhe: d.granular_scopes, erro: d.error?.message } : acesso };
 }
 
 function traduzir(e: string) {

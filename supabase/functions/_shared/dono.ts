@@ -1,7 +1,8 @@
 import Anthropic from 'npm:@anthropic-ai/sdk@0.134.0';
 import { zodOutputFormat } from 'npm:@anthropic-ai/sdk@0.134.0/helpers/zod';
 import { z } from 'npm:zod@4.6.7';
-import { baixarMetaMidia } from './wa.ts';
+import { baixarMetaMidia, lerBase, baseTexto } from './wa.ts';
+import { cotar } from './cotacao.ts';
 
 // Canal do dono: o Claudio manda mensagem do número pessoal (wa_settings.dono_wa) para o WhatsApp das casas e o
 // Hub trata como comando, não como cliente. A IA (Claude Haiku) transforma a frase em UMA ação de uma lista fechada;
@@ -64,6 +65,8 @@ export async function processarDono(sb: SB, m: MsgDono, { teste = false, enviar 
   }
   if (r) { /* erro do áudio já respondido */ }
   else if (['image', 'document'].includes(m.tipo) && m.midia) r = await lerDocumento(sb, m);
+  // Figurinha, reação, aviso do sistema ou mensagem antiga entregue com atraso: não há o que responder
+  else if (!texto && (!['image', 'document', 'video'].includes(m.tipo) || Date.now() - m.ts.getTime() > 3600e3)) return { dono: true, ignorado: `mensagem do tipo ${m.tipo}` };
   else if (!texto) r = { acao: 'midia', texto: 'Esse tipo de mensagem eu não leio. Manda texto, áudio, foto ou PDF.' };
   else {
     let x: Comando;
@@ -146,6 +149,9 @@ async function entender(sb: SB, historico: any[], texto: string, pend: Pendente 
   const dia = new Intl.DateTimeFormat('pt-BR', { weekday: 'long', timeZone: 'America/Sao_Paulo' }).format(new Date());
   const ultima = await ultimaAcao(sb);
   const lembrete = await ultimoLembrete(sb);
+  // As mesmas informações que o robô dos clientes usa (sem Wi-Fi, cofre nem Pix)
+  const { data: casas } = await sb.from('properties').select('id,nome').order('nome');
+  const base = baseTexto(await lerBase(sb), casas || [], { paraRobo: true });
   const system = `Você é o assistente do Claudio dentro do Hub, o sistema pessoal dele. Ele é DJ (DJ CLAU), engenheiro, tem a Argila Lab (ferramentas para cerâmica) e aluga 3 casas em Pipa/RN (QS39 = Casa Frida, QS40 = Casa Azul, QS50 = Casa Terracota). Ele escreve pelo WhatsApp, do jeito que fala. Transforme a ÚLTIMA mensagem dele em UMA ação. Hoje é ${dia}, ${d}, agora são ${agoraHHMM()} (fuso de Brasília).
 
 Ações:
@@ -162,11 +168,11 @@ Ações:
 - corrigir: corrige o último registro ("o valor é 3800", "era dia 16", "foi no dinheiro", "é da Casa Azul"). Preencha SÓ os campos que mudam (valor, data, hora, forma, categoria, casa, titulo, local, cliente, etapa).
 - confirmar: só quando há uma proposta esperando (abaixo) e ele concorda ("sim", "pode", "confirma", "isso", "ok"). Se junto corrigir algo ("sim, mas é da Casa Azul", "pode, foi 130", "é da Anabela"), preencha só esses campos. Se a proposta pergunta "só este ou todos": "só hoje"/"só esse"/"só este" = confirmar com escopo so_este; "todas"/"todos"/"todas as próximas" = confirmar com escopo todos.
 - cancelar: só quando há uma proposta esperando e ele recusa ("não", "descarta", "deixa pra lá").
-- conversa: cumprimento, agradecimento, pedido de ajuda ou algo que não se encaixa. ajuda: pediu_ajuda se ele pergunta o que você faz/como usar ("ajuda", "o que você faz?"); nao_entendi se não deu para entender ou é algo que você não sabe fazer; nenhum em cumprimento/agradecimento. resposta: UMA frase curta; em nao_entendi, diga o que não entendeu ou não sabe fazer e, se der, sugira o jeito que funciona (ex.: "Ainda não mexo em X; posso criar uma tarefa para você lembrar"). Nunca liste exemplos de comandos.
+- conversa: cumprimento, agradecimento, pedido de ajuda, pergunta sobre as casas que as INFORMAÇÕES DAS CASAS respondem (horário de check-in, pets, regras, quartos, como se fosse um hóspede perguntando) ou algo que não se encaixa. Pergunta sobre as casas: responda em resposta com o que está nas informações, completo e direto, com ajuda = nenhum. ajuda: pediu_ajuda se ele pergunta o que você faz/como usar ("ajuda", "o que você faz?"); nao_entendi se não deu para entender ou é algo que você não sabe fazer; nenhum em cumprimento/agradecimento. resposta: UMA frase curta; em nao_entendi, diga o que não entendeu ou não sabe fazer e, se der, sugira o jeito que funciona (ex.: "Ainda não mexo em X; posso criar uma tarefa para você lembrar"). Nunca liste exemplos de comandos.
 
 Datas em AAAA-MM-DD; sem ano = próxima ocorrência a partir de hoje; "sexta" = a próxima sexta. Valores em reais como número ("3,5 mil" = 3500, "4k" = 4000). Nunca invente dado que ele não disse.
 Campo que não se aplica ou que ele não disse: texto vazio "", número 0, ou "nenhum" nas listas ("nulo" acima quer dizer isso).
-${pend ? `PROPOSTA ESPERANDO o "sim" dele: ${pend.resumo}\n` : ''}${lembrete ? `Último lembrete enviado a ele, há ${Math.round((Date.now() - Date.parse(lembrete.lembrete_enviado_em)) / 60e3)} min: "${lembrete.titulo}" ("feito"/"adia" se referem a ele).\n` : ''}${ultima ? `Último registro feito por você (é o que "desfaz"/"corrigir" alteram), há ${Math.round((Date.now() - Date.parse(ultima.criado_em)) / 60e3)} min: ${ultima.resumo}` : 'Nenhum registro nas últimas 24 h ("desfaz"/"corrigir" não têm o que alterar: use conversa).'}`;
+${pend ? `PROPOSTA ESPERANDO o "sim" dele: ${pend.resumo}\n` : ''}${lembrete ? `Último lembrete enviado a ele, há ${Math.round((Date.now() - Date.parse(lembrete.lembrete_enviado_em)) / 60e3)} min: "${lembrete.titulo}" ("feito"/"adia" se referem a ele).\n` : ''}${ultima ? `Último registro feito por você (é o que "desfaz"/"corrigir" alteram), há ${Math.round((Date.now() - Date.parse(ultima.criado_em)) / 60e3)} min: ${ultima.resumo}` : 'Nenhum registro nas últimas 24 h ("desfaz"/"corrigir" não têm o que alterar: use conversa).'}${base ? `\n<informacoes_das_casas>\n${base}\n</informacoes_das_casas>` : ''}`;
   const conversa = historico.map(m => `${m.direcao === 'in' ? 'Claudio' : 'Hub'}: ${m.texto}`).join('\n');
   const r = await new Anthropic().messages.parse({
     model: 'claude-haiku-5-5',
@@ -810,16 +816,10 @@ const duracao = (ms: number) => { const m = Math.max(1, Math.round(ms / 60e3)); 
 
 async function casasLivres(sb: SB, x: Comando) {
   if (!isoOk(x.checkin) || !isoOk(x.checkout) || x.checkout! <= x.checkin!) return 'Me diz a entrada e a saída (ex.: "de 20 a 23/11 pra 4").';
-  try {
-    const r = await fetch(`${Deno.env.get('SUPABASE_URL')}/functions/v1/airbnb-quote`, {
-      method: 'POST', headers: { Authorization: `Bearer ${Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ checkin: x.checkin, checkout: x.checkout, adultos: x.pessoas && x.pessoas > 0 ? x.pessoas : 2, ...(x.casa ? { casas: [x.casa] } : {}) }),
-      signal: AbortSignal.timeout(40000),
-    });
-    const j = await r.json();
-    if (!j?.mensagem) throw new Error(j?.error || `status ${r.status}`);
-    return `🏠 ${dm(x.checkin!)} a ${dm(x.checkout!)}, ${x.pessoas || 2} pessoas${x.pessoas ? '' : ' (não disse quantas)'}:\n${String(j.mensagem).replace(/^Olá!\s*/, '')}`;
-  } catch (e) { console.error('dono airbnb-quote', e); return 'Não consegui consultar o Airbnb agora. Tenta pelo botão em Aluguéis.'; }
+  const j = await cotar(sb, x.checkin!, x.checkout!, x.pessoas && x.pessoas > 0 ? x.pessoas : 2, null, x.casa ? [x.casa] : undefined);
+  if (j?.preco_falha) return `Não consegui o valor da reserva direta (${j.preco_falha}).`;
+  if (!j?.mensagem) return 'Não consegui consultar as casas agora. Tenta pelo botão em Aluguéis.';
+  return `🏠 ${dm(x.checkin!)} a ${dm(x.checkout!)}, ${x.pessoas || 2} pessoas${x.pessoas ? '' : ' (não disse quantas)'}:\n${String(j.mensagem).replace(/^Olá!\s*/, '').replace(/\n(Alguma dessas opções|Quer que eu separe)[^\n]*$/, '')}`;
 }
 
 // ---------- resumo do dia (wa-dono, 7h30 e 18h) ----------

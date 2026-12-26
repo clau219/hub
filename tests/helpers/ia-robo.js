@@ -128,7 +128,7 @@ function extrair(system, conteudo) {
 
 // Resposta de disponibilidade e valores: copia os valores da consulta, casa pedida primeiro, próximo passo no fim
 function redigir(system, conteudo, { mentir = false, separar = false } = {}) {
-  const consulta = (system.match(/<consulta_airbnb>\n([\s\S]*?)\n<\/consulta_airbnb>/) || [])[1] || '';
+  const consulta = (system.match(/<consulta>\n([\s\S]*?)\n<\/consulta>/) || [])[1] || '';
   const base = (system.match(/<informacoes_das_casas>\n([\s\S]*?)\n<\/informacoes_das_casas>/) || [])[1] || '';
   const linhas = consulta.split('\n').filter(l => l.startsWith('- ')).map(l => l.slice(2)).filter(l => !/não foi possível consultar/.test(l));
   const conv = lerConversa(conteudo);
@@ -174,7 +174,7 @@ export function ligarIA(opcoes = {}) {
     const system = String(params.system || ''), conteudo = params.messages?.[0]?.content || '';
     if (ia.foraDoAr) throw new Error('overloaded');
     if (/comprovantes de Pix/.test(system)) { ia.tipos.push('comprovante'); return lerComprovante(params.messages?.[0]?.content); }
-    if (/<consulta_airbnb>/.test(system)) { ia.tipos.push('redigir'); return redigir(system, conteudo, ia); }
+    if (/<consulta>/.test(system)) { ia.tipos.push('redigir'); return redigir(system, conteudo, ia); }
     if (/Classifique a ÚLTIMA mensagem/.test(system)) { ia.tipos.push('extrair'); return extrair(system, conteudo); }
     ia.tipos.push('desconhecida');
     throw new Error('chamada de IA não prevista pela IA simulada');

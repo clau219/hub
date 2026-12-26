@@ -33,6 +33,7 @@ import { zodOutputFormat } from 'npm:@anthropic-ai/sdk@0.134.0/helpers/zod';
 import { z } from 'npm:zod@4.6.7';
 import { enviarZapi, enviarMeta, canalWa, baixarMetaMidia, lerBase, baseTexto, campoAPreencher, avisarPush, ultimoErroEnvio } from '../_shared/wa.ts';
 import { ehDono, processarDono } from '../_shared/dono.ts';
+import { cotar, agendaDoMes, textoCotacao } from '../_shared/cotacao.ts';
 
 const SB_URL = Deno.env.get('SUPABASE_URL')!;
 const SB_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
@@ -214,7 +215,8 @@ async function decidir(sb: SB, e: Entrada, conversa: any, deal_id: string, msgId
     return responderRobo(sb, e, deal_id, saudar(`${PEDE_ESCRITO} Se for sobre vaga, me conta a data de entrada, a de saída e quantas pessoas, que eu já te passo os valores.`, historico, e.nome), teste);
   }
   const { data: casas } = await sb.from('properties').select('id,nome').order('nome');
-  const base = baseTexto(await lerBase(sb), casas || [], { paraRobo: true });
+  const dadosBase = await lerBase(sb), geral = dadosBase.geral || {};
+  const base = baseTexto(dadosBase, casas || [], { paraRobo: true });
   let x: Extracao;
   try { x = await extrair(historico, casas || [], base); }
   catch (err) { console.error('IA', err); return { deal_id, respondeu: false, motivo: 'IA indisponível: ' + (err as Error).message }; }
@@ -229,11 +231,16 @@ async function decidir(sb: SB, e: Entrada, conversa: any, deal_id: string, msgId
   // Pergunta para o Claudio com dado novo ("somos 4, aceita cartão?"): segue com valores e avisa da pergunta; sem dado
   // novo ("dá pra parcelar?"), só avisa que vai confirmar, sem repetir a cotação. Dúvida que muda o preço com o pedido
   // completo ("vamos levar o cachorro, pode?"): cota de novo (com a taxa de pet) e responde junto
-  const completo = !!conversa.pedido && !oQueFalta(combinarPedido(conversa.pedido, x));
+  const completo = !oQueFalta(combinarPedido(conversa.pedido, x));
   const disponibilidade = paraClaudio
-    ? trouxeDados && (x.assunto === 'disponibilidade_preco' || !!conversa.pedido)
-    : x.assunto === 'disponibilidade_preco' || (x.assunto === 'duvida' && trouxeDados && completo);
-  if (paraClaudio && !disponibilidade) return await encaminhar(sb, e, deal_id, x, paraClaudio, historico, teste);
+    ? trouxeDados && (x.assunto === 'disponibilidade_preco' || !!conversa.pedido || completo)
+    : x.assunto === 'disponibilidade_preco' || (x.assunto === 'duvida' && trouxeDados && completo && !!conversa.pedido);
+  // Pergunta feita junto ("aceita cachorro? quanto fica...?"): a resposta vai antes, para nada ficar sem resposta
+  // (a IA às vezes lista a pergunta e esquece de responder: aí pergunta de novo, só isso)
+  const serve = (r?: string | null) => (r?.trim() && valoresNaBase(r, base) && !campoAPreencher(r) ? r.trim() : '');
+  const lateral = !x.perguntas?.length || !base || ['reservar', 'agradecimento', 'duvida'].includes(x.assunto) ? ''
+    : serve(x.resposta) || serve(await responderPerguntas(x.perguntas, base).catch(err => { console.error('perguntas', err); return null; }));
+  if (paraClaudio && !disponibilidade) return await encaminhar(sb, e, deal_id, x, paraClaudio, historico, teste, lateral);
 
   // "Obrigado", "ok", "vou ver com minha esposa": resposta curta, sem puxar assunto, e o card sai do "Responder"
   if (x.assunto === 'agradecimento') return await agradecer(sb, e, conversa, deal_id, x, historico, teste);
@@ -268,20 +275,45 @@ async function decidir(sb: SB, e: Entrada, conversa: any, deal_id: string, msgId
   } else if (saudacao || falta) {
     // Falta algo para consultar: pergunta só isso, de forma específica (não chuta data nem número de pessoas)
     texto = falta ? pergunta(falta, pedido!) : PEDE_TUDO;
+    // "Quero a Casa Azul em janeiro": diz os períodos livres do mês e a faixa de diárias, e só então pergunta os dias
+    if (falta?.datas && pedido!.mes) {
+      const alvo = (casas || []).filter((c: any) => pedido!.casa === 'qualquer' || c.id === pedido!.casa);
+      let ag = await agendaDoMes(sb, pedido!.mes, alvo, pedido!.hospedes).catch(err => { console.error('agenda do mês', err); return null; });
+      // A casa pedida não tem (ou não cabe): mostra as outras também
+      if (ag && alvo.length === 1 && !ag.casas[0].livres.length) {
+        const outras = await agendaDoMes(sb, pedido!.mes, (casas || []).filter((c: any) => c.id !== pedido!.casa), pedido!.hospedes).catch(() => null);
+        if (outras) ag = { ...ag, casas: [...ag.casas, ...outras.casas] };
+      }
+      if (ag) texto = textoDoMes(ag, pedido!);
+    }
     // O cliente perguntou de novo sem dar as datas: explica por que precisa, em vez de repetir a mesma frase
     if (texto === PEDE_TUDO && ultimaDoRobo(historico)?.texto.endsWith(PEDE_TUDO)) texto = PEDE_TUDO_DE_NOVO;
+    if (lateral) texto = `${lateral}\n\n${texto}`;
   } else {
-    cot = await cotar(datas!.checkin, datas!.checkout, pedido!.hospedes!, pedido!.pets);
+    cot = await cotar(sb, datas!.checkin, datas!.checkout, pedido!.hospedes!, pedido!.pets);
+    // Sem o valor da tabela direta não informa preço: avisa que vai confirmar e chama o Claudio
+    const semPreco = precoIndisponivel(cot, pedido!.casa);
+    if (semPreco) return await encaminhar(sb, e, deal_id, x, `Quer valores de ${dm(datas!.checkin)} a ${dm(datas!.checkout)}, ${quem(pedido!.hospedes!, pedido!.pets)} (${semPreco})`, historico, teste);
     const casasOk = (cot?.casas || []).filter((c: any) => c.status !== 'erro');
     if (!cot?.mensagem || !casasOk.length) return { deal_id, respondeu: false, motivo: 'consulta ao Airbnb falhou: fica para você', extracao: x, cotacao: cot };
-    // A IA escreve a resposta com os números da consulta (foco na casa pedida, nome do cliente, próximo passo);
-    // se ela errar algum valor, deixar campo a preencher ou falhar, vai a mensagem padrão da airbnb-quote
-    redigido = await redigir(historico, cot, base, '', e.nome).catch(err => { console.error('redigir', err); return null; });
-    if (redigido && campoAPreencher(redigido)) { console.warn('redigir: campo a preencher; vai a mensagem padrão'); redigido = null; }
-    texto = redigido || cot.mensagem;
+    const ant0 = antecedencia(datas!.checkin);
+    if (cot.direto) {
+      // Preço, datas e próximo passo em texto fixo (cotacao.ts); com pergunta para o Claudio, ele responde antes de fechar
+      const pct = ant0 < PRAZO_INTEGRAL ? 100 : Math.min(100, Math.max(1, +(geral.sinal_pct || 0) || 50));
+      const fecho = ant0 === 0 || paraClaudio ? null : pct >= 100 ? 'O pagamento do valor total, por Pix, confirma a reserva.' : `O sinal de ${pct}%, por Pix, confirma a reserva.`;
+      const corpo = textoCotacao(cot, pedido!.casa, fecho);
+      if (!corpo) return { deal_id, respondeu: false, motivo: 'consulta das casas falhou: fica para você', extracao: x, cotacao: cot };
+      texto = lateral ? `${lateral}\n\n${corpo}` : corpo;
+    } else {
+      // Sem a tabela direta cadastrada: valores do Airbnb, e a IA escreve a resposta com os números da consulta;
+      // se errar algum valor, deixar campo a preencher ou falhar, vai a mensagem padrão da airbnb-quote
+      redigido = await redigir(historico, cot, base, '', e.nome, x.perguntas || []).catch(err => { console.error('redigir', err); return null; });
+      if (redigido && campoAPreencher(redigido)) { console.warn('redigir: campo a preencher; vai a mensagem padrão'); redigido = null; }
+      texto = redigido || (lateral ? `${lateral}\n${String(cot.mensagem).replace(/^Olá!\s*/, '')}` : cot.mensagem);
+    }
   }
   if (!redigido) texto = saudar(texto, historico, e.nome);
-  if (paraClaudio && !redigido) texto += `\n\n${avisoConfirmar(true)}`;
+  if (paraClaudio && !redigido) texto += `\n\n${/desconto/i.test(paraClaudio) ? avisoConfirmar(true).replace('Sobre a sua outra pergunta', 'Sobre o desconto') : avisoConfirmar(true)}`;
   // Entrada hoje: a casa pode não estar pronta; o próximo passo é do Claudio (a IA foi instruída a não perguntar se quer reservar)
   const ant = cot && datas ? antecedencia(datas.checkin) : null;
   if (ant === 0 && cot.casas.some((c: any) => c.status === 'livre')) texto += `\n\n${AVISO_HOJE}`;
@@ -335,13 +367,13 @@ const avisoConfirmar = (outra = false) => outra
 const AVISOS_CONFIRMAR = /vou confirmar (isso )?e (já te retorno|te retorno logo cedo)/i;
 const destaque = (q: string) => `❓ Cliente pergunta: ${q}`.slice(0, 140);
 
-async function encaminhar(sb: SB, e: Entrada, deal_id: string, x: Extracao, q: string, historico: any[], teste: boolean) {
+async function encaminhar(sb: SB, e: Entrada, deal_id: string, x: Extracao, q: string, historico: any[], teste: boolean, lateral = '') {
   await sb.from('deals').update({ proxima_acao: destaque(q), data_proxima_acao: hoje(), updated_at: new Date().toISOString() }).eq('id', deal_id);
   // Já avisou o cliente e o Claudio ainda não respondeu: não repete o aviso nem o push (o card já mostra a pergunta nova)
   const ultimaResposta = [...historico].reverse().find(m => m.autor !== 'cliente');
-  if (ultimaResposta?.autor === 'robo' && AVISOS_CONFIRMAR.test(String(ultimaResposta.texto)))
+  if (ultimaResposta?.autor === 'robo' && !lateral && AVISOS_CONFIRMAR.test(String(ultimaResposta.texto)))
     return { deal_id, respondeu: false, motivo: 'pergunta para você: o cliente já sabe que você vai confirmar', extracao: x, para_claudio: q };
-  const texto = saudar(avisoConfirmar(), historico, e.nome);
+  const texto = saudar(lateral ? `${lateral}\n\n${avisoConfirmar(true)}` : avisoConfirmar(), historico, e.nome);
   const enviado = teste ? { wamid: `teste-out-${crypto.randomUUID()}` } : await enviar(e.wa_id, texto, e.phoneId);
   if (!enviado) return { deal_id, respondeu: false, motivo: `${FALHA_ENVIO}: ${ultimoErroEnvio()}`, extracao: x, para_claudio: q };
   await sb.from('wa_messages').insert({ wamid: enviado.wamid, wa_id: e.wa_id, deal_id, direcao: 'out', autor: 'robo', texto });
@@ -510,11 +542,15 @@ async function reservar(sb: SB, e: Entrada, conversa: any, deal_id: string, x: E
     return encaminhar(sb, e, deal_id, x, `Quer reservar${nomeCasa ? ` a ${nomeCasa}` : ''} de ${dm(pedido.checkin!)} a ${dm(fimDe(pedido)!)} (chave Pix não cadastrada)`, historico, teste);
   }
   const datas = normalizarDatas(pedido)!;
-  const cot = await cotar(datas.checkin, datas.checkout, pedido.hospedes!, pedido.pets);
+  const cot = await cotar(sb, datas.checkin, datas.checkout, pedido.hospedes!, pedido.pets);
   const lista = (cot?.casas || []) as any[];
-  if (!lista.some(c => c.status !== 'erro')) return { deal_id, respondeu: false, motivo: 'consulta ao Airbnb falhou: fica para você', extracao: x };
+  if (!cot?.preco_falha && !lista.some(c => c.status !== 'erro')) return { deal_id, respondeu: false, motivo: 'consulta ao Airbnb falhou: fica para você', extracao: x };
+  const semPreco = precoIndisponivel(cot, pedido.casa);
+  if (semPreco) return encaminhar(sb, e, deal_id, x, `Quer reservar de ${dm(datas.checkin)} a ${dm(datas.checkout)}, ${quem(pedido.hospedes!, pedido.pets)} (${semPreco})`, historico, teste);
   const livres = lista.filter(c => c.status === 'livre');
   const periodo = `de ${dm(datas.checkin)} a ${dm(datas.checkout)}`;
+  if (cot.direto && lista.find(k => k.id === pedido.casa)?.status !== 'livre')
+    return responderRobo(sb, e, deal_id, saudar(textoCotacao(cot, pedido.casa, '') || cot.mensagem, historico, e.nome), teste, { extracao: x });
   if (pedido.casa === 'qualquer') {
     // Falta escolher a casa: mostra só as livres
     const texto = livres.length
@@ -640,7 +676,7 @@ async function conferirComprovante(sb: SB, e: Entrada, conversa: any, deal_id: s
   }
   if (!problemas.length) {
     // Antes de confirmar: a casa continua livre no Airbnb e no Hub
-    const cot = await cotar(s.checkin, s.checkout, s.hospedes, s.pets);
+    const cot = await cotar(sb, s.checkin, s.checkout, s.hospedes, s.pets);
     if ((cot?.casas || []).find((c: any) => c.id === s.casa)?.status !== 'livre') problemas.push('a casa não está mais livre no Airbnb');
     const { data: bks } = await sb.from('bookings').select('id,checkin,checkout,status').eq('property_id', s.casa).neq('status', 'cancelada');
     if ((bks || []).some((b: any) => b.checkin < s.checkout && b.checkout > s.checkin)) problemas.push('já existe reserva ou bloqueio nessas datas no Hub');
@@ -691,6 +727,8 @@ const ExtracaoSchema = z.object({
   hospedes: z.number().int().nullable(),
   pets: z.number().int().nullable(),
   datas_exatas: z.boolean(),
+  mes: z.string().nullable(),
+  perguntas: z.array(z.string()),
   resumo: z.string(),
   resposta: z.string().nullable(),
   pergunta_claudio: z.string().nullable(),
@@ -707,19 +745,22 @@ Classifique a ÚLTIMA mensagem do cliente, usando as anteriores como contexto. O
 - "disponibilidade_preco": pergunta se há vaga, quanto custa, valores ou diária para um período (mesmo que ainda sem datas).
 - "reservar": quer reservar ou fechar uma casa ("quero reservar", "vamos fechar a azul", "como faço para reservar?"), pede o Pix ou os dados para pagar o sinal, ou diz que já pagou ou vai mandar o comprovante. Escolher uma casa ou dizer novas datas depois de receber valores SEM dizer que quer reservar ("a azul, dia 05/11", "e para o feriado?") NÃO é reservar: é "disponibilidade_preco".
 - "confirmar_reserva": quer negociar desconto, condição especial ou forma de pagamento diferente do Pix do sinal (cartão, parcelado).
+- Mensagem que cita uma casa ou um mês querendo se hospedar ("quero a Casa Azul em janeiro", mesmo com datas ou pessoas em branco: "Datas: ___") é "disponibilidade_preco", nunca "saudacao".
 - "saudacao": só cumprimenta ou chama ("oi", "olá", "bom dia", "tudo bem?", "?", "alguém aí?") ou pede informações de forma genérica ("queria informações sobre as casas"), sem pergunta concreta.
 - "duvida": pergunta sobre as casas, regras, localização, horários, pets ou comodidades que as INFORMAÇÕES DAS CASAS abaixo respondem por completo.
 - "agradecimento": só agradece, concorda, se despede ou diz que vai pensar / falar com alguém e depois retorna ("obrigado", "ok, valeu", "show", "vou ver com minha esposa e te falo", "👍"), sem pergunta nem dado novo. Se junto vier pergunta ou dado (datas, pessoas, casa), use o assunto dela.
 - "outro": qualquer outra coisa (dúvida que as informações não respondem, reclamação, pedido especial, conversa).
 
 Datas: converta para AAAA-MM-DD. Datas sem ano são a próxima ocorrência a partir de hoje. "Fim de semana" = sexta a domingo (saída no domingo). Feriados citados pelo nome (Réveillon, Carnaval etc.): use as datas do próximo feriado. Se o cliente der só a entrada e o número de noites, preencha noites e deixe checkout nulo. Se não houver data clara, deixe nulo: nunca invente.
-datas_exatas: true SOMENTE se as datas que o cliente disse são precisas, com dia e mês (ex.: "de 17 a 20 de novembro", "dia 5/12, 3 noites", "chego dia 17/11" — mesmo que ainda falte a saída), ou se respondeu confirmando ("sim", "isso", "certo") as datas que o Robô perguntou. false quando usou expressões vagas: "fim de semana", "semana que vem", feriado pelo nome (Réveillon, Carnaval, Natal, Páscoa), só o mês, dia sem o mês ("dia 20"), "umas X noites", "entre X e Y", "por volta de". Mesmo com datas_exatas false, preencha checkin/checkout com a sua melhor interpretação (o sistema pergunta ao cliente se está certo). Se nesta mensagem o cliente só respondeu o que o Robô perguntou (ex.: "fico até dia 20", "somos 4"), junte com o que ele já tinha dito antes na conversa.
+datas_exatas: true SOMENTE se as datas que o cliente disse são precisas, com dia e mês (ex.: "de 17 a 20 de novembro", "dia 5/12, 3 noites", "chego dia 17/11" — mesmo que ainda falte a saída), ou se respondeu confirmando ("sim", "isso", "certo") as datas que o Robô perguntou. false quando usou expressões vagas: "fim de semana", "semana que vem", feriado pelo nome (Réveillon, Carnaval, Natal, Páscoa), só o mês, dia sem o mês ("dia 20"), "umas X noites", "entre X e Y", "por volta de". Mesmo com datas_exatas false, preencha checkin/checkout com a sua melhor interpretação (o sistema pergunta ao cliente se está certo), menos quando ele só disse o mês: aí deixe checkin e checkout nulos e preencha mes. Se nesta mensagem o cliente só respondeu o que o Robô perguntou (ex.: "fico até dia 20", "somos 4"), junte com o que ele já tinha dito antes na conversa.
+mes: AAAA-MM quando o cliente quer um mês sem dizer os dias ("em janeiro", "no fim de março"), a próxima ocorrência a partir de hoje, considerando a conversa se ele ainda não deu os dias; nulo se já há dia ou se não falou de mês.
+perguntas: as perguntas da mensagem atual do cliente que as INFORMAÇÕES DAS CASAS respondem, além de vaga e preço, curtas (ex.: ["aceita cachorro?", "tem berço?"]); lista vazia se não houver. Se a mensagem mistura uma dessas perguntas com vaga, valores ou datas, o assunto é "disponibilidade_preco" e a pergunta vai aqui.
 casa: a casa citada pelo nome na última mensagem ou antes na conversa (se o cliente não mudou de ideia), ou "qualquer". hospedes: total de pessoas (adultos + crianças) considerando a conversa toda: se o cliente disse antes ("somos 6") e não mudou, repita; nulo só se nunca disse.
 pets: quantos animais de estimação vão junto, considerando a conversa toda ("levo um cachorrinho" = 1, "dois cachorros" = 2, "não vamos levar pet" = 0); nulo se o cliente nunca falou de pet. Se perguntou se pode levar sem dizer quantos, 1.
 resumo: até 8 palavras para o card, ex.: "Vaga 20-23/11, 6 pessoas, Casa Azul".
-pergunta_claudio: se a ÚLTIMA mensagem do cliente traz uma pergunta ou pedido que só o dono (Claudio) pode decidir ou informar, escreva-a aqui, curta e em 3ª pessoa (ex.: "Pede desconto para 5 noites", "Quer levar um cachorro grande", "Quer fazer check-in às 8h", "Quer pagar por Pix fora do Airbnb"). Entram: desconto ou negociação de preço; pet, festa, evento ou visita quando as informações das casas não respondem; check-in antecipado ou checkout tardio; forma de pagamento diferente do Pix do sinal (cartão, parcelado); qualquer informação das casas que não está abaixo. Se a mesma mensagem também traz datas ou número de pessoas para a reserva, use assunto "disponibilidade_preco" e preencha pergunta_claudio. NÃO entram: o que o próprio cliente responde (datas, pessoas, casa), o que as informações das casas respondem, cumprimentos, agradecimentos e conversa. Senão, nulo.
+pergunta_claudio: se a ÚLTIMA mensagem do cliente traz uma pergunta ou pedido que só o dono (Claudio) pode decidir ou informar, escreva-a aqui, curta e em 3ª pessoa (ex.: "Pede desconto para 5 noites", "Quer levar um cachorro grande", "Quer fazer check-in às 8h", "Quer pagar por Pix fora do Airbnb"). Entram: desconto ou negociação de preço; pet, festa, evento ou visita quando as informações das casas não respondem; check-in antecipado ou checkout tardio; forma de pagamento diferente do Pix do sinal (cartão, parcelado); qualquer informação das casas que não está abaixo. Se a mesma mensagem também traz datas ou número de pessoas para a reserva, use assunto "disponibilidade_preco" e preencha pergunta_claudio. NÃO entram: vaga, valor ou total da estadia, com ou sem pet e com qualquer número de pessoas (o sistema calcula); o que o próprio cliente responde (datas, pessoas, casa), o que as informações das casas respondem, cumprimentos, agradecimentos e conversa. Senão, nulo.
 resposta: quando assunto = "agradecimento": uma frase curta e calorosa, como uma pessoa responderia no WhatsApp (ex.: "Imagina! Fico à disposição 😊", "Claro, sem pressa! Qualquer dúvida é só chamar"), sem números, valores, datas nem promessas.
-Quando assunto = "duvida": a resposta para o cliente, em português do Brasil, curta e cordial, como uma pessoa da equipe no WhatsApp, no tom de quem já está conversando (sem "Olá"), usando SOMENTE fatos das informações das casas, sem inventar nem prometer nada além delas. Nunca escreva campos para preencher (colchetes, chaves, "XX", "nome do cliente"): o texto vai pronto para o cliente. Nos outros assuntos, nulo.
+Quando assunto = "duvida": a resposta para o cliente, em português do Brasil, curta e cordial, como uma pessoa da equipe no WhatsApp, no tom de quem já está conversando (sem "Olá"), usando SOMENTE fatos das informações das casas, sem inventar nem prometer nada além delas. Nunca escreva campos para preencher (colchetes, chaves, "XX", "nome do cliente"): o texto vai pronto para o cliente. Quando perguntas não está vazia (com qualquer assunto): responda aqui só essas perguntas, do mesmo jeito, sem dizer que falta informação para as outras, sem falar de vaga nem do preço da estadia. Nos outros casos, nulo.
 resumo, quando assunto = "agradecimento": o que o cliente disse, ex.: "Agradeceu", "Vai falar com a esposa".
 
 <informacoes_das_casas>
@@ -730,7 +771,7 @@ ${base || '(nenhuma informação cadastrada: nunca use "duvida")'}
   const r = await client.messages.parse({
     model: 'claude-haiku-5-5',
     max_tokens: 4000,
-    output_config: { effort: 'low', format: zodOutputFormat(ExtracaoSchema) },
+    output_config: { effort: 'medium', format: zodOutputFormat(ExtracaoSchema) },
     system,
     messages: [{ role: 'user', content: `<conversa>\n${conversa}\n</conversa>` }],
   });
@@ -738,17 +779,33 @@ ${base || '(nenhuma informação cadastrada: nunca use "duvida")'}
   return r.parsed_output;
 }
 
+// Só as dúvidas que a ficha das casas responde, sem vaga nem preço da estadia
+const PerguntasSchema = z.object({ resposta: z.string() });
+async function responderPerguntas(perguntas: string[], base: string): Promise<string | null> {
+  const r = await new Anthropic().messages.parse({
+    model: 'claude-haiku-5-5',
+    max_tokens: 2000,
+    output_config: { effort: 'medium', format: zodOutputFormat(PerguntasSchema) },
+    system: `Você atende pelo WhatsApp os hóspedes de 3 casas de temporada em Pipa/RN. Responda às perguntas do cliente usando SOMENTE as informações abaixo, em português do Brasil, em uma ou duas frases curtas e cordiais, sem cumprimentar, sem oferecer mais nada e sem falar de vaga nem do preço da estadia. Se alguma pergunta não for respondida pelas informações, ignore-a, sem comentar. Se nenhuma for, devolva resposta vazia.
+<informacoes_das_casas>
+${base}
+</informacoes_das_casas>`,
+    messages: [{ role: 'user', content: perguntas.map(q => `- ${q}`).join('\n') }],
+  });
+  return r.parsed_output?.resposta || null;
+}
+
 // ---------- o que o cliente já disse (wa_contacts.pedido) e o que falta perguntar ----------
-type Pedido = { casa: string; checkin: string | null; checkout: string | null; noites: number | null; hospedes: number | null; pets?: number | null; datas_exatas: boolean; em: string; cotado?: string | null };
+type Pedido = { casa: string; checkin: string | null; checkout: string | null; noites: number | null; hospedes: number | null; pets?: number | null; datas_exatas: boolean; mes?: string | null; em: string; cotado?: string | null };
 const isoOk = (s: string | null | undefined) => !!s && /^\d{4}-\d{2}-\d{2}$/.test(s) && !isNaN(Date.parse(s));
 
 // O que veio agora tem prioridade; o que não veio continua o que o cliente disse antes (até 7 dias)
 // A mensagem muda o pedido guardado (datas, confirmação das datas, pessoas, pets)? Sem pedido válido, qualquer dado conta
 function trazNovidade(antigo: Partial<Pedido> | null | undefined, x: Extracao) {
   const v = antigo && Date.now() - Date.parse(antigo.em || '') < 7 * 864e5 ? antigo : null;
-  if (!v) return !!(x.checkin || x.checkout || x.noites || x.hospedes || x.pets);
+  if (!v) return !!(x.checkin || x.checkout || x.noites || x.hospedes || x.pets || x.mes);
   const n: any = combinarPedido(v, x);
-  return ['checkin', 'checkout', 'noites', 'hospedes', 'pets'].some(k => n[k] != null && n[k] !== (v as any)[k]) || (n.datas_exatas && !v.datas_exatas);
+  return ['checkin', 'checkout', 'noites', 'hospedes', 'pets', 'mes'].some(k => n[k] != null && n[k] !== (v as any)[k]) || (n.datas_exatas && !v.datas_exatas);
 }
 
 function combinarPedido(antigo: Partial<Pedido> | null | undefined, x: Extracao): Pedido {
@@ -760,11 +817,16 @@ function combinarPedido(antigo: Partial<Pedido> | null | undefined, x: Extracao)
     pets: x.pets != null && x.pets >= 0 ? Math.min(5, x.pets) : v.pets ?? null,
     datas_exatas: !!v.datas_exatas, em: new Date().toISOString(),
   };
+  // Só o mês ("em janeiro"): vale até ele dizer os dias; um mês novo substitui os dias antigos
+  const mes = !isoOk(x.checkin) && /^\d{4}-\d{2}$/.test(x.mes || '') ? x.mes! : null;
+  if (mes && !p.checkin?.startsWith(mes)) { p.mes = mes; p.checkin = p.checkout = null; p.noites = null; p.datas_exatas = false; }
+  else if (v.mes && !isoOk(x.checkin) && !p.checkin) p.mes = v.mes;
   if (isoOk(x.checkin)) {
     // Nova entrada sem saída: a saída antiga não vale mais (pergunta de novo)
     if (x.checkin !== v.checkin) { p.checkout = null; p.noites = null; }
     p.checkin = x.checkin;
-    p.datas_exatas = x.datas_exatas;
+    // "De 10 a 14", depois de ter dito "em janeiro": o mês já é conhecido, não pergunta de novo
+    p.datas_exatas = x.datas_exatas || (!!v.mes && x.checkin!.startsWith(v.mes) && isoOk(x.checkout));
   }
   if (isoOk(x.checkout)) { p.checkout = x.checkout; p.noites = null; }
   else if (x.noites && x.noites > 0) { p.noites = x.noites; p.checkout = null; }
@@ -824,12 +886,38 @@ function pergunta(f: Falta, p: Pedido): string {
 const RedacaoSchema = z.object({ texto: z.string() });
 const moeda = (v: number) => 'R$ ' + v.toLocaleString('pt-BR', { minimumFractionDigits: v % 1 ? 2 : 0, maximumFractionDigits: 2 });
 
-// O que a consulta ao Airbnb devolveu, em texto, com os valores no mesmo formato que a IA deve copiar
+// Motivo para não informar preço (null = pode informar): tabela com problema, ou sem a diária da casa pedida nessas datas
+function precoIndisponivel(cot: any, casa: string): string | null {
+  if (!cot) return null;
+  if (cot.preco_falha) return cot.preco_falha;
+  const cs = (cot.casas || []) as any[];
+  const alvo = casa === 'qualquer' ? cs.filter(c => c.status === 'livre' || c.status === 'sem_preco') : cs.filter(c => c.id === casa);
+  return alvo.length && alvo.every(c => c.status === 'sem_preco') ? 'sem diária na tabela para essas datas' : null;
+}
+
+const MESES = ['janeiro', 'fevereiro', 'março', 'abril', 'maio', 'junho', 'julho', 'agosto', 'setembro', 'outubro', 'novembro', 'dezembro'];
+const e_ = (l: string[]) => (l.length > 1 ? `${l.slice(0, -1).join(', ')} e ${l.at(-1)}` : l[0] || '');
+const faixa = (c: any) => (c.min == null ? '' : c.min === c.maxDiaria ? `, com diária de ${moeda(c.min)}` : `, com diárias de ${moeda(c.min)} a ${moeda(c.maxDiaria)}`);
+// Resposta para quem disse só o mês: o que está livre, quanto custa e a próxima pergunta
+function textoDoMes(ag: any, p: Pedido): string {
+  const mes = MESES[+ag.mes.slice(5) - 1];
+  const periodos = (c: any) => e_(c.livres.map((l: any) => `de ${dm(l.de)} a ${dm(l.ate)}`));
+  const comVaga = ag.casas.filter((c: any) => c.livres.length);
+  const pede = `Quais dias vocês preferem?${p.hospedes ? '' : ' E quantas pessoas vão?'}`;
+  const pedida = p.casa !== 'qualquer' ? ag.casas.find((c: any) => c.id === p.casa) : null;
+  if (pedida?.livres.length) return `A ${pedida.nome} está livre em ${mes} ${periodos(pedida)}${faixa(pedida)}.\n${pede}`;
+  const abre = pedida ? (pedida.cabe ? `A ${pedida.nome} já está ocupada em ${mes}.` : `A ${pedida.nome} recebe até ${pedida.max} pessoas.`) : '';
+  if (!comVaga.length) return `${abre || `As casas já estão ocupadas em ${mes}.`} Vocês têm outro mês em vista? Assim eu já vejo o que está livre.`;
+  return `${abre ? `${abre} Em ${mes}, temos livre:` : `Em ${mes}, temos livre:`}\n${comVaga.map((c: any) => `• ${c.nome}: ${periodos(c)}${faixa(c)}`).join('\n')}\n${pede}`;
+}
+
+// O que a consulta devolveu, em texto, com os valores no mesmo formato que a IA deve copiar
 function fatosCotacao(cot: any) {
   const p = (n: number, s: string, pl: string) => `${n} ${n === 1 ? s : pl}`;
-  const alt = (a: any) => a ? ` Alternativa livre: de ${dm(a.checkin)} a ${dm(a.checkout)}, total ${moeda(a.total)}${a.diaria ? ` (${moeda(a.diaria)} por noite)` : ''}.` : '';
+  const dentro = (v: any) => (v.diaria ? ` (${moeda(v.diaria)} por noite)` : '');
+  const alt = (a: any) => a ? ` Alternativa livre: de ${dm(a.checkin)} a ${dm(a.checkout)}, total ${moeda(a.total)}${dentro(a)}.` : '';
   const linhas = (cot.casas || []).map((c: any) => {
-    if (c.status === 'livre') return `- ${c.nome}: LIVRE. Total ${moeda(c.total)}${c.diaria ? ` (${moeda(c.diaria)} por noite)` : ''}.`;
+    if (c.status === 'livre') return `- ${c.nome}: LIVRE. Total ${moeda(c.total)}${dentro(c)}.`;
     if (c.status === 'nao_aceita_pet') return `- ${c.nome}: NÃO ACEITA PETS (sem pet estaria livre).`;
     if (c.status === 'capacidade') return `- ${c.nome}: NÃO COMPORTA ${p(cot.adultos, 'hóspede', 'hóspedes')}.`;
     if (c.status === 'min_noites') return `- ${c.nome}: nessa data pede no mínimo ${c.min_noites} noites.${alt(c.alternativa)}`;
@@ -841,19 +929,32 @@ function fatosCotacao(cot: any) {
   return [`Período consultado: ${dm(cot.checkin)} a ${dm(cot.checkout)} (${p(cot.noites, 'noite', 'noites')}), ${p(cot.adultos, 'hóspede', 'hóspedes')}${cot.pets ? ` e ${p(cot.pets, 'pet', 'pets')} (valores já com a taxa de pet)` : ''}.`, entrada, ...linhas].join('\n');
 }
 
-// Todo "R$ ..." do texto precisa ser um valor da consulta; e, havendo casa livre ou alternativa, ao menos um valor precisa aparecer
-function valoresConferem(texto: string, cot: any) {
-  const ok = new Set<number>();
-  for (const c of cot.casas || []) for (const v of [c.total, c.diaria, c.alternativa?.total, c.alternativa?.diaria]) if (v != null) ok.add(Math.round(+v * 100));
-  const achados = [...texto.matchAll(/R\$\s*([\d.]+(?:,\d{1,2})?)/g)].map(m => Math.round(+m[1].replace(/\./g, '').replace(',', '.') * 100));
-  if (achados.some(v => !ok.has(v))) return false;
-  return ok.size === 0 || achados.length > 0;
+const valoresEm = (texto: string) => [...texto.matchAll(/R\$\s*(\d[\d.]*(?:,\d{1,2})?)/g)].map(m => Math.round(+m[1].replace(/\.(?=\d{3})/g, '').replace(/\.$/, '').replace(',', '.') * 100));
+// Resposta tirada da base: só pode citar valores que estão nela
+const valoresNaBase = (texto: string, base: string) => { const ok = new Set(valoresEm(base)); return valoresEm(texto).every(v => ok.has(v)); };
+
+// Todo "R$ ..." do texto precisa ser um valor da consulta ou das informações das casas (ex.: a taxa de pet), e toda
+// data dd/mm precisa ter saído da consulta ou da conversa; havendo casa livre ou alternativa, um valor dela precisa aparecer.
+// Devolve o que está errado (null = pode mandar)
+function erroNoTexto(texto: string, cot: any, base: string, historico: any[]): string | null {
+  const totais = new Set<number>(), ok = new Set(valoresEm(base));
+  for (const c of cot.casas || []) for (const v of [c, c.alternativa]) if (v) {
+    for (const n of [v.total, v.diaria]) if (n != null) { totais.add(Math.round(+n * 100)); ok.add(Math.round(+n * 100)); }
+  }
+  const achados = valoresEm(texto);
+  const fora = achados.find(v => !ok.has(v));
+  if (fora != null) return `o valor ${moeda(fora / 100)} não está na consulta`;
+  if (totais.size && !achados.some(v => totais.has(v))) return 'faltou dizer o total da casa livre ou da alternativa';
+  const datas = (t: string) => [...t.matchAll(/(?<![\d/])(\d{1,2})\/(\d{1,2})(?!\d)/g)].map(m => `${+m[1]}/${+m[2]}`);
+  const datasOk = new Set(datas(`${fatosCotacao(cot)}\n${historico.map(m => m.texto).join('\n')}`));
+  const outra = datas(texto).find(d => !datasOk.has(d));
+  return outra ? `a data ${outra} não está na consulta` : null;
 }
 
 // O robô não segura data: "deixo separada", "seguro pra você", "fica garantida", "já está reservada"
 const PROMESSA = /separad[ao]s?\b|\bsegur(o|ar|amos)\b.{0,20}(casa|data|pra|para)|bloque(io|ar|ada|amos)|garant(o|ir|ida|imos)\b|j[aá] (est[aá] |fica )?reservad/i;
 
-async function redigir(historico: any[], cot: any, base: string, aviso: string, nomePerfil?: string | null) {
+async function redigir(historico: any[], cot: any, base: string, aviso: string, nomePerfil?: string | null, perguntas: string[] = []) {
   const primeiro = primeiroNome(nomePerfil);
   const emAndamento = conversando(historico);
   const ant = antecedencia(cot.checkin);
@@ -868,9 +969,12 @@ O cliente pode ter mandado várias mensagens seguidas desde a última resposta: 
 ${emAndamento ? 'A conversa já está em andamento: NÃO cumprimente e NÃO comece com "Olá" ou "Oi".' : `É o começo da conversa: comece com "${periodo()}${primeiro ? `, ${primeiro}` : ''}!" (é ${periodo().toLowerCase()} em Pipa agora).`}
 Regras:
 - Disponibilidade, datas e valores: use SOMENTE a consulta abaixo e copie os valores exatamente como estão escritos (ex.: "R$ 1.450"). Nunca invente valor, desconto, taxa, data ou disponibilidade, e não faça contas.
-- Se o cliente pediu uma casa específica, responda sobre ela primeiro. Cite as outras só se a pedida não estiver livre, como alternativa.
-- Se nenhuma casa estiver livre, ofereça as alternativas de data que a consulta trouxer; se não houver, peça outras datas.
-- Se a mensagem do cliente também perguntar algo que as informações das casas respondem (pets, horários, capacidade, comodidades), responda junto. Se perguntar algo que não está nelas, diga que o Claudio confirma em seguida.
+- Comece pela resposta: se a casa está livre e quanto fica, ou que não está. Nada de rodeio, de "vou verificar" nem de elogio à casa.
+- Se o cliente pediu uma casa específica, responda sobre ela primeiro. Cite as outras só se a pedida não estiver livre, como alternativa. Não cite casa que não comporta o grupo.
+- Se a casa pedida estiver ocupada, nunca termine só com "está ocupada": ofereça a data alternativa com o valor; sem ela, outra casa livre; sem nenhuma, os próximos períodos livres. Diga a melhor opção, não a lista inteira.
+- Se a data pede mais noites, diga "nessa data o mínimo é de N noites" (não diga que está ocupada nem indisponível) e já ofereça o período maior com o valor.
+- Diga cada informação uma vez só. Não acrescente o que o cliente não perguntou: nada de piscina, localização, "cabe todo mundo" ou outras qualidades da casa.
+${perguntas.length ? `- O cliente também perguntou: ${perguntas.map(q => `"${q}"`).join('; ')}. Responda a cada uma, com as informações das casas.\n` : ''}- Se a mensagem do cliente também perguntar algo que as informações das casas respondem (pets, horários, capacidade, comodidades), responda junto. Se perguntar algo que não está nelas, diga que vai confirmar isso e já retorna.
 - Nunca confirme reserva, não peça dados pessoais e não fale de Pix.
 - O texto vai direto para o cliente: nunca escreva campos para preencher (colchetes, chaves, "XX", "nome do cliente", "data"). Se não souber o nome, escreva sem nome.
 - Fale de pets só se o cliente falou de pet ou se a consulta foi feita com pet.
@@ -878,35 +982,31 @@ Regras:
 - Quando a entrada for hoje ou amanhã, diga "hoje" ou "amanhã" junto com a data.
 ${fim}${aviso ? `\n- Diga também, com suas palavras: "${aviso}"` : ''}
 
-<consulta_airbnb>
+<consulta>
 ${fatosCotacao(cot)}
-</consulta_airbnb>
+</consulta>
 <informacoes_das_casas>
 ${base || '(nada cadastrado)'}
 </informacoes_das_casas>`;
   const conversa = historico.map(m => `${m.autor === 'cliente' ? 'Cliente' : m.autor === 'robo' ? 'Atendimento' : 'Claudio'}: ${m.texto}`).join('\n');
-  const r = await new Anthropic().messages.parse({
-    model: 'claude-haiku-5-5',
-    max_tokens: 1500,
-    output_config: { effort: 'low', format: zodOutputFormat(RedacaoSchema) },
-    system,
-    messages: [{ role: 'user', content: `<conversa>\n${conversa}\n</conversa>` }],
-  });
-  const texto = r.parsed_output?.texto?.trim();
-  if (!texto) return null;
-  if (PROMESSA.test(texto)) { console.warn('redigir: ofereceu segurar a casa; vai a mensagem padrão'); return null; }
-  if (!valoresConferem(texto, cot)) { console.warn('redigir: valor que não está na consulta; vai a mensagem padrão'); return null; }
-  return texto;
-}
-
-async function cotar(checkin: string, checkout: string, adultos: number, pets?: number | null) {
-  try {
-    const r = await fetch(`${SB_URL}/functions/v1/airbnb-quote`, {
-      method: 'POST', headers: { Authorization: `Bearer ${SB_KEY}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ checkin, checkout, adultos, ...(pets ? { pets } : {}) }), signal: AbortSignal.timeout(40000),
+  // Se o texto sair com valor ou data que não está na consulta, diz o erro e pede de novo, uma vez
+  let correcao = '';
+  for (let i = 0; i < 2; i++) {
+    const r = await new Anthropic().messages.parse({
+      model: 'claude-haiku-5-5',
+      max_tokens: 3000,
+      output_config: { effort: 'medium', format: zodOutputFormat(RedacaoSchema) },
+      system,
+      messages: [{ role: 'user', content: `<conversa>\n${conversa}\n</conversa>${correcao}` }],
     });
-    return await r.json();
-  } catch (e) { console.error('airbnb-quote', e); return null; }
+    const texto = r.parsed_output?.texto?.trim();
+    if (!texto) return null;
+    const erro = PROMESSA.test(texto) ? 'prometeu separar, segurar ou garantir a casa' : erroNoTexto(texto, cot, base, historico);
+    if (!erro) return texto;
+    console.warn(`redigir: ${erro}${i ? '; vai a mensagem padrão' : '; pede de novo'}`);
+    correcao = `\n<rascunho_recusado motivo="${erro}">\n${texto}\n</rascunho_recusado>\nEscreva de novo, corrigindo esse erro.`;
+  }
+  return null;
 }
 
 // ---------- envio: Z-API (se configurada) ou WhatsApp Cloud API ----------
