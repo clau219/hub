@@ -351,7 +351,7 @@ export function bookingForm(b = {}) {
   // Boas-vindas da reserva salva (casa, datas e nome; "Hóspede Airbnb" fica sem nome) para colar no chat
   dlg().querySelector('#bvBk')?.addEventListener('click', async () => {
     try {
-      const r = textoBoasVindas({ base: await lerBaseCasas(), casa: b.property_id, nomeCasa: prop(b.property_id)?.nome, checkin: b.checkin, checkout: b.checkout, nome: b.hospede });
+      const r = textoBoasVindas({ base: await lerBaseCasas(), casa: b.property_id, nomeCasa: prop(b.property_id)?.nome, checkin: b.checkin, checkout: b.checkout, nome: b.hospede, guia: b.guia });
       if (r.falta) return toast(`Preencha “${r.falta}” em WhatsApp → Informações das casas`, 5000);
       await navigator.clipboard.writeText(r.texto);
       toast('Boas-vindas copiada: cole no chat do hóspede');

@@ -12,6 +12,7 @@
 //   comprovante (foto/PDF) que chega depois é lido pela IA e, se tudo bater (valor, recebedor, data, E2E inédito
 //   e casa ainda livre), o robô cria a reserva direta, registra o sinal e confirma; senão, manda conferir.
 //   Um comprovante bem falsificado ainda passa: o push "confira o sinal no banco" existe para isso.
+// - quem pergunta de uma casa (ou recebe valores) ganha em seguida a apresentação dela em PDF, uma vez só (apresentacao.ts);
 // - mensagens que você manda pelo app (ecos) ficam registradas e silenciam o robô naquela conversa.
 // Jeito de gente: espera uns segundos e responde a rajada ("oi" / "tudo bem?" / "tem vaga dia 20?") de uma vez só;
 // cumprimenta pelo horário e pelo nome; responde "obrigado" sem puxar assunto (uma vez só); pede por escrito quando
@@ -34,6 +35,7 @@ import { z } from 'npm:zod@4.6.7';
 import { enviarZapi, enviarMeta, canalWa, baixarMetaMidia, lerBase, baseTexto, campoAPreencher, avisarPush, ultimoErroEnvio } from '../_shared/wa.ts';
 import { ehDono, processarDono } from '../_shared/dono.ts';
 import { cotar, agendaDoMes, textoCotacao } from '../_shared/cotacao.ts';
+import { mandarApresentacao } from './apresentacao.ts';
 
 const SB_URL = Deno.env.get('SUPABASE_URL')!;
 const SB_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
@@ -183,7 +185,9 @@ async function processarEntrada(sb: SB, e: Entrada, { teste = false }) {
 
   // O que o robô decidiu fica gravado na mensagem (a aba WhatsApp mostra "por que não respondeu")
   const r: Record<string, any> = await decidir(sb, e, conversa, deal_id, msg!.id, teste);
-  await sb.from('wa_messages').update({ extracao: { ...(r.extracao || {}), robo: r.respondeu ? 'respondeu' : r.motivo } }).eq('id', msg!.id);
+  const ap = await mandarApresentacao(sb, e, conversa, r, hoje(), teste);
+  if (ap.enviadas.length) r.apresentacoes = ap.enviadas;
+  await sb.from('wa_messages').update({ extracao: { ...(r.extracao || {}), robo: r.respondeu ? 'respondeu' : r.motivo, ...(ap.enviadas.length || ap.motivo ? { apresentacao: ap.motivo || ap.enviadas.join(', ') } : {}) } }).eq('id', msg!.id);
   if (!teste && String(r.motivo || '').startsWith(FALHA_ENVIO)) await avisarFalhaEnvio(sb, r.motivo).catch(err => console.error('aviso de falha', err));
   return r;
 }
@@ -355,7 +359,7 @@ async function decidir(sb: SB, e: Entrada, conversa: any, deal_id: string, msgId
   await sb.from('deals').update(patch).eq('id', deal_id);
   if (paraClaudio && !teste) await avisar(sb, e, paraClaudio);
   else if (urg && !teste) await avisarUrgente(sb, e, urg, `${livre.nome}, ${dm(datas!.checkin)} a ${dm(datas!.checkout)}, ${quem(pedido!.hospedes!, pedido!.pets)}: ${moeda(livre.total)}`);
-  return { deal_id, respondeu: true, texto, extracao: x, teste, ...(paraClaudio ? { para_claudio: paraClaudio } : {}) };
+  return { deal_id, respondeu: true, texto, extracao: x, teste, ...(cot ? { cotacao: cot } : {}), ...(paraClaudio ? { para_claudio: paraClaudio } : {}) };
 }
 
 // ---------- pergunta que só o Claudio responde ----------
@@ -474,7 +478,7 @@ async function motivoSilencio(sb: SB, c: any, e: Entrada) {
   if (!comprovanteEsperado(c, e) && e.tipo !== 'audio' && (e.tipo !== 'text' || !e.texto?.trim())) return `mensagem do tipo ${e.tipo}: fica para você`;
   if (c.ultima_manual && Date.now() - Date.parse(c.ultima_manual) < cfg.horas_silencio * 3600e3) return `você respondeu à mão nas últimas ${cfg.horas_silencio} h`;
   const { count } = await sb.from('wa_messages').select('id', { count: 'exact', head: true })
-    .eq('wa_id', c.wa_id).eq('autor', 'robo').gte('enviado_em', new Date(Date.now() - 864e5).toISOString());
+    .eq('wa_id', c.wa_id).eq('autor', 'robo').neq('tipo', 'document').gte('enviado_em', new Date(Date.now() - 864e5).toISOString());
   if ((count || 0) >= cfg.max_respostas_dia) return `limite de ${cfg.max_respostas_dia} respostas automáticas em 24 h`;
   return null;
 }
@@ -496,8 +500,9 @@ const ultimaDoRobo = (historico: any[]) => historico.findLast(m => m.autor !== '
 const ultimasDoCliente = (historico: any[]) => historico.slice(historico.findLastIndex(m => m.autor !== 'cliente') + 1).map(m => m.texto).join('\n');
 
 async function historicoConversa(sb: SB, wa_id: string) {
-  const { data } = await sb.from('wa_messages').select('autor,texto,enviado_em,extracao').eq('wa_id', wa_id).order('enviado_em', { ascending: false }).limit(12);
-  return (data || []).reverse().filter((m: any) => m.texto);
+  const { data } = await sb.from('wa_messages').select('autor,tipo,texto,enviado_em,extracao').eq('wa_id', wa_id).order('enviado_em', { ascending: false }).limit(15);
+  // O PDF da apresentação não é fala do robô: fora do histórico, a última resposta dele continua sendo o texto
+  return (data || []).filter((m: any) => m.texto && !(m.autor === 'robo' && m.tipo === 'document')).slice(0, 12).reverse();
 }
 
 // Outra mensagem do cliente, ainda sem resposta decidida, chegou depois desta (mesmo segundo: desempata pelo id)

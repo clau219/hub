@@ -204,6 +204,14 @@ export function createClient(url, key, opcoes = {}) {
       if (!f) return { data: null, error: erro(`rpc ${nome} não simulada`) };
       try { return { data: await f(args), error: null }; } catch (e) { return { data: null, error: erro(e.message) }; }
     },
+    // Só o que o código usa: link assinado de um arquivo privado (b.arquivos = nomes que existem, ex.: 'guias/QS40.pdf')
+    storage: {
+      from: bucket => ({
+        createSignedUrl: async (nome, segundos) => (banco().arquivos || []).includes(`${bucket}/${nome}`)
+          ? { data: { signedUrl: `https://projeto.supabase.co/storage/v1/object/sign/${bucket}/${nome}?token=assinado&s=${segundos}` }, error: null }
+          : { data: null, error: erro('Object not found') },
+      }),
+    },
     functions: {
       invoke: async (nome, o = {}) => {
         const b = banco();

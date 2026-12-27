@@ -39,17 +39,32 @@ export function traduzirErroMeta(status: number, err: any): string {
 
 // Envia texto pela API oficial (WA_TOKEN + WA_PHONE_ID, ou o número que veio no webhook). Fora da janela de 24 h
 // depois da última mensagem da pessoa a Meta recusa texto livre: devolve null e o motivo vai para o log.
-export async function enviarMeta(to: string, body: string, phoneIdWebhook?: string) {
+export const enviarMeta = (to: string, body: string, phoneIdWebhook?: string) =>
+  postarMeta(to, { type: 'text', text: { preview_url: false, body } }, phoneIdWebhook);
+
+async function postarMeta(to: string, conteudo: Record<string, unknown>, phoneIdWebhook?: string) {
   const phoneId = Deno.env.get('WA_PHONE_ID') || phoneIdWebhook;
   const token = Deno.env.get('WA_TOKEN');
   if (!phoneId || !token) { erroEnvio = 'faltam WA_TOKEN ou WA_PHONE_ID no Supabase'; console.error('WA_TOKEN/WA_PHONE_ID ausentes'); return null; }
   const r = await fetch(`${GRAPH()}/${phoneId}/messages`, {
     method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ messaging_product: 'whatsapp', recipient_type: 'individual', to, type: 'text', text: { preview_url: false, body } }),
+    body: JSON.stringify({ messaging_product: 'whatsapp', recipient_type: 'individual', to, ...conteudo }),
   });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) { erroEnvio = traduzirErroMeta(r.status, j?.error); console.error('envio WhatsApp', r.status, JSON.stringify(j)); return null; }
   return { wamid: j.messages?.[0]?.id as string };
+}
+
+// PDF por link público (o WhatsApp baixa o arquivo do link), com legenda, pelo canal que está valendo
+export async function enviarDocumento(to: string, { link, arquivo, legenda }: { link: string; arquivo: string; legenda: string }, phoneId?: string) {
+  if (canalWa() === 'meta') return postarMeta(to, { type: 'document', document: { link, filename: arquivo, caption: legenda } }, phoneId);
+  const r = await fetch(`https://api.z-api.io/instances/${Deno.env.get('ZAPI_INSTANCE')}/token/${Deno.env.get('ZAPI_TOKEN')}/send-document/pdf`, {
+    method: 'POST', headers: { 'Client-Token': Deno.env.get('ZAPI_CLIENT_TOKEN') || '', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ phone: to, document: link, fileName: arquivo.replace(/\.pdf$/i, ''), caption: legenda }),
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || !(j.messageId || j.id)) { erroEnvio = `a Z-API recusou (${String(j?.error || j?.message || r.status).slice(0, 160)})`; console.error('envio Z-API', r.status, JSON.stringify(j)); return null; }
+  return { wamid: (j.messageId || j.id) as string };
 }
 
 // Envia pelo canal que está valendo

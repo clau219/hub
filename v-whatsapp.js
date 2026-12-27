@@ -422,7 +422,7 @@ function boasVindas(conv) {
   const casa = b?.property_id || casaConv;
   if (!casa) return { aviso: 'Não achei reserva nem casa nesta conversa: lance a reserva no nome da pessoa ou diga a casa na oportunidade.' };
   const nomeCasa = casasDaBase().find(c => c.id === casa)?.nome;
-  return textoBoasVindas({ base: D.base, casa, nomeCasa, checkin: b?.checkin, checkout: b?.checkout, nome: b?.hospede || nome });
+  return textoBoasVindas({ base: D.base, casa, nomeCasa, checkin: b?.checkin, checkout: b?.checkout, nome: b?.hospede || nome, guia: b?.status === 'confirmada' ? b.guia : null });
 }
 
 // ---------- base de informações das casas (app_config 'wa_base') ----------

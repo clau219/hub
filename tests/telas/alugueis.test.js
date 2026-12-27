@@ -321,9 +321,10 @@ describe('Reserva: copiar boas-vindas', () => {
   const abrirReserva = id => { A.render(el); clicar(`tbody tr[data-bk=${id}]`); };
 
   test('copia a mensagem com casa, datas, cofre e Wi-Fi da reserva', async () => {
-    comBase(BASE); abrirReserva('b1');
+    comBase(BASE); S.bookings.find(b => b.id === 'b1').guia = '1b4e28ba-2fa1-41d2-883f-0016d3cca427'; abrirReserva('b1');
     clicar('#bvBk'); await esperar(10);
     const t = await navigator.clipboard.readText();
+    assert.match(t, /functions\/v1\/guia\?r=1b4e28ba-2fa1-41d2-883f-0016d3cca427\n/);
     assert.match(t, /^Olá, Ana! 😊 Que alegria receber você na Casa Frida!\n\n🏡 CASA FRIDA QS39\n/);
     assert.match(t, /📅 CHECK-IN\n20\/10\/2026, a partir das 14h\n/);
     assert.match(t, /📅 CHECK-OUT\n23\/10\/2026, até as 10h\n/);

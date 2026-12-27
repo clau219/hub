@@ -302,6 +302,17 @@ describe('WhatsApp: Boas-vindas', () => {
     assert.match(t, /Boa estadia! 🌴\nClaudio$/);
     assert.ok(!/\[[^\]]+\]/.test(t), 'nada a preencher');
   });
+  test('reserva confirmada: leva o link do guia da casa; sem código ou sem reserva, não', async () => {
+    const guia = '1b4e28ba-2fa1-41d2-883f-0016d3cca427';
+    await abrirCom(comCasas({ QS40: AZUL }, d => { d.bookings[0].guia = guia; }));
+    $('[data-pronta=boasvindas]').click();
+    assert.match(tx().value, new RegExp(`📖 GUIA DA CASA[^]*https://\\S+/functions/v1/guia\\?r=${guia}\\n\\n📋 REGRAS`));
+    for (const mexer of [() => {}, d => { d.bookings = []; }, d => { Object.assign(d.bookings[0], { guia, status: 'bloqueio' }); }]) {
+      await abrirCom(comCasas({ QS40: AZUL }, mexer));
+      $('[data-pronta=boasvindas]').click();
+      assert.doesNotMatch(tx().value, /guia\?r=|undefined/);
+    }
+  });
   test('sem reserva no nome: usa a casa da conversa e deixa as datas em colchetes (o Enviar barra)', async () => {
     await abrirCom(comCasas({ QS40: AZUL }, d => { d.bookings = []; }));
     $('[data-pronta=boasvindas]').click();

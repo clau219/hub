@@ -2,6 +2,7 @@
 // Usada na aba WhatsApp (resposta pronta) e na reserva em Aluguéis (copiar para o chat do Airbnb).
 // Os dados vêm da base das casas (app_config 'wa_base'); cofre_senha, lixo e pets ficam fora do que o robô lê.
 import * as db from './db.js';
+import { CONFIG } from './config.js';
 
 const CASA = { QS39: 'Casa Frida', QS40: 'Casa Azul', QS50: 'Casa Terracota' };
 
@@ -12,8 +13,11 @@ export async function lerBase() {
   try { return JSON.parse(data?.value || '{}') || {}; } catch { return {}; }
 }
 
+// Link do guia da casa em PDF (Edge Function 'guia'): só abre com a reserva confirmada, de 7 dias antes até a saída
+const linkGuia = guia => (guia && CONFIG.SUPABASE_URL ? `${CONFIG.SUPABASE_URL.replace(/\/$/, '')}/functions/v1/guia?r=${guia}` : '');
+
 // { texto } ou { falta: 'campo (casa)' }. Sem datas, ficam [dd/mm/aaaa]; nome vazio ou "Hóspede Airbnb", sem nome.
-export function textoBoasVindas({ base = {}, casa, nomeCasa, checkin, checkout, nome }) {
+export function textoBoasVindas({ base = {}, casa, nomeCasa, checkin, checkout, nome, guia }) {
   const g = base.geral || {};
   nomeCasa ||= CASA[casa] || casa;
   const x = base.casas?.[casa] || {};
@@ -26,6 +30,7 @@ export function textoBoasVindas({ base = {}, casa, nomeCasa, checkin, checkout, 
   const primeiro = /^h[óo]spede\b/i.test(String(nome || '').trim()) ? '' : String(nome || '').trim().split(/\s+/)[0];
   const cap = v('capacidade').match(/\d+/)?.[0];
   const pets = v('pets') || g.pets?.trim();
+  const link = linkGuia(guia);
   return { texto: `Olá${primeiro ? `, ${primeiro}` : ''}! 😊 Que alegria receber você na ${nomeCasa}!
 
 🏡 ${nomeCasa.toUpperCase()} ${casa}
@@ -46,7 +51,11 @@ Deixe a chave de volta no cofre e confira se portas e janelas ficaram fechadas.
 📶 WI-FI
 Rede: ${v('wifi_rede')}
 Senha: ${v('wifi_senha')}
-
+${link ? `
+📖 GUIA DA CASA (português e inglês)
+Como chegar, dicas de Pipa, restaurantes e emergências:
+${link}
+` : ''}
 📋 REGRAS DA CASA
 ${[cap ? `• Até ${cap} hóspedes. Visitas só com aviso prévio, porque o condomínio exige autorização na portaria` : '• Visitas só com aviso prévio, porque o condomínio exige autorização na portaria',
   '• Silêncio a partir das 22h', '• Proibido fumar dentro da casa', '• Festas e eventos não são permitidos',
