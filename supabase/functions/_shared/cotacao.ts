@@ -195,8 +195,30 @@ export async function agendaDoMes(sb: any, mes: string, casas: { id: string; nom
     const cabe = !hospedes || !t?.max || hospedes <= t.max;
     // A saída pode cair no dia 1º do mês seguinte
     const livres = cabe ? periodosLivres(agenda.reservas, c.id, de, ate) : [];
-    const ds = livres.flatMap(p => Array.from({ length: p.noites }, (_, i) => +(t?.diarias?.[somaDias(p.de, i)] ?? 0)));
-    const ok = ds.length > 0 && ds.every(v => v > 0);
-    return { id: c.id, nome: c.nome, cabe, max: t?.max ?? null, livres, min: ok ? Math.min(...ds) : null, maxDiaria: ok ? Math.max(...ds) : null };
+    return { id: c.id, nome: c.nome, cabe, max: t?.max ?? null, inclui: t?.inclui ?? null, livres, ...faixaDiarias(t, livres) };
+  }) };
+}
+
+const faixaDiarias = (t: CasaPreco | undefined, livres: Periodo[]) => {
+  const ds = livres.flatMap(p => Array.from({ length: p.noites }, (_, i) => +(t?.diarias?.[somaDias(p.de, i)] ?? 0)));
+  const ok = ds.length > 0 && ds.every(v => v > 0);
+  return { min: ok ? Math.min(...ds) : null, maxDiaria: ok ? Math.max(...ds) : null };
+};
+
+// Sem mês nem datas: os períodos livres que começam nas próximas 5 semanas (até 3 por casa) ou, se não houver, o primeiro
+// em 90 dias. `aberto` = livre até o fim da busca (não dá para dizer quando termina)
+export async function proximasLivres(sb: any, casas: { id: string; nome: string }[], hospedes?: number | null) {
+  const tabela = await lerTabela(sb);
+  if (!tabela || tabela === 'falha') return null;
+  const agenda = await lerReservas(sb);
+  if (!agenda.ok) return null;
+  const de = somaDias(hojePipa(), 1), ate = somaDias(de, 90), perto = somaDias(de, 35);
+  return { casas: casas.map(c => {
+    const t = tabela.casas[c.id];
+    const cabe = !hospedes || !t?.max || hospedes <= t.max;
+    const todos = cabe ? periodosLivres(agenda.reservas, c.id, de, ate) : [];
+    const cedo = todos.filter(p => p.de <= perto).slice(0, 3);
+    const livres = (cedo.length ? cedo : todos.slice(0, 1)).map(p => ({ ...p, aberto: p.ate === ate }));
+    return { id: c.id, nome: c.nome, cabe, max: t?.max ?? null, inclui: t?.inclui ?? null, livres, ...faixaDiarias(t, livres) };
   }) };
 }

@@ -34,7 +34,8 @@ import { zodOutputFormat } from 'npm:@anthropic-ai/sdk@0.134.0/helpers/zod';
 import { z } from 'npm:zod@4.6.7';
 import { enviarZapi, enviarMeta, canalWa, baixarMetaMidia, lerBase, baseTexto, campoAPreencher, avisarPush, ultimoErroEnvio } from '../_shared/wa.ts';
 import { ehDono, processarDono } from '../_shared/dono.ts';
-import { cotar, agendaDoMes, textoCotacao } from '../_shared/cotacao.ts';
+import { cotar, agendaDoMes, proximasLivres, textoCotacao } from '../_shared/cotacao.ts';
+import { frasePronta, semCasaDoAnuncio, textoTresCasas } from './anuncio.ts';
 import { mandarApresentacao } from './apresentacao.ts';
 
 const SB_URL = Deno.env.get('SUPABASE_URL')!;
@@ -44,7 +45,7 @@ const ACAO_RESPONDER = 'Responder WhatsApp';
 
 type SB = ReturnType<typeof createClient>;
 type Midia = { url?: string; mime: string; base64?: string; metaId?: string };
-type Entrada = { wa_id: string; nome?: string | null; wamid: string; tipo: string; texto: string | null; ts: Date; phoneId?: string; midia?: Midia | null };
+type Entrada = { wa_id: string; nome?: string | null; wamid: string; tipo: string; texto: string | null; ts: Date; phoneId?: string; midia?: Midia | null; anuncio?: boolean };
 
 Deno.serve(async req => {
   const url = new URL(req.url);
@@ -96,7 +97,7 @@ async function processarWebhook(sb: SB, body: any) {
     if (ch.field === 'messages') {
       const nomes = Object.fromEntries((v.contacts || []).map((c: any) => [c.wa_id, c.profile?.name]));
       for (const m of v.messages || []) {
-        const e: Entrada = { wa_id: m.from, nome: nomes[m.from], wamid: m.id, tipo: m.type, texto: textoDe(m), ts: new Date(+m.timestamp * 1000), phoneId, midia: midiaDe(m) };
+        const e: Entrada = { wa_id: m.from, nome: nomes[m.from], wamid: m.id, tipo: m.type, texto: textoDe(m), ts: new Date(+m.timestamp * 1000), phoneId, midia: midiaDe(m), anuncio: m.referral?.source_type === 'ad' || !!m.referral?.ctwa_clid };
         if (await ehDono(sb, e.wa_id)) await processarDono(sb, e, { enviar: (to, t) => enviar(to, t, phoneId) });
         else await processarEntrada(sb, e, {});
       }
@@ -224,6 +225,12 @@ async function decidir(sb: SB, e: Entrada, conversa: any, deal_id: string, msgId
   let x: Extracao;
   try { x = await extrair(historico, casas || [], base); }
   catch (err) { console.error('IA', err); return { deal_id, respondeu: false, motivo: 'IA indisponível: ' + (err as Error).message }; }
+  // Primeiro contato de quem veio do anúncio, sem datas nem casa escolhida: apresenta as três casas
+  const frase = frasePronta(ultimasDoCliente(historico));
+  const apresentar = (frase || !!e.anuncio) && !conversando(historico) && !conversa.pedido?.sinal && x.casa === 'qualquer' && !isoOk(x.checkin)
+    && (frase ? ['disponibilidade_preco', 'saudacao', 'duvida', 'outro'] : ['disponibilidade_preco', 'saudacao']).includes(x.assunto);
+  // Veio de novo pelo anúncio: o pedido antigo (casa, datas) não vale mais
+  if (apresentar) { x = { ...x, assunto: 'disponibilidade_preco', resposta: x.perguntas?.length ? x.resposta : null }; conversa = { ...conversa, pedido: null }; }
   await sb.from('wa_messages').update({ extracao: x }).eq('id', msgId);
   if (x.resumo) await sb.from('deals').update({ proxima_acao: `${ACAO_RESPONDER}: ${x.resumo}`.slice(0, 140) }).eq('id', deal_id);
 
@@ -236,9 +243,9 @@ async function decidir(sb: SB, e: Entrada, conversa: any, deal_id: string, msgId
   // novo ("dá pra parcelar?"), só avisa que vai confirmar, sem repetir a cotação. Dúvida que muda o preço com o pedido
   // completo ("vamos levar o cachorro, pode?"): cota de novo (com a taxa de pet) e responde junto
   const completo = !oQueFalta(combinarPedido(conversa.pedido, x));
-  const disponibilidade = paraClaudio
+  const disponibilidade = apresentar || (paraClaudio
     ? trouxeDados && (x.assunto === 'disponibilidade_preco' || !!conversa.pedido || completo)
-    : x.assunto === 'disponibilidade_preco' || (x.assunto === 'duvida' && trouxeDados && completo && !!conversa.pedido);
+    : x.assunto === 'disponibilidade_preco' || (x.assunto === 'duvida' && trouxeDados && completo && !!conversa.pedido));
   // Pergunta feita junto ("aceita cachorro? quanto fica...?"): a resposta vai antes, para nada ficar sem resposta
   // (a IA às vezes lista a pergunta e esquece de responder: aí pergunta de novo, só isso)
   const serve = (r?: string | null) => (r?.trim() && valoresNaBase(r, base) && !campoAPreencher(r) ? r.trim() : '');
@@ -280,7 +287,12 @@ async function decidir(sb: SB, e: Entrada, conversa: any, deal_id: string, msgId
     // Falta algo para consultar: pergunta só isso, de forma específica (não chuta data nem número de pessoas)
     texto = falta ? pergunta(falta, pedido!) : PEDE_TUDO;
     // "Quero a Casa Azul em janeiro": diz os períodos livres do mês e a faixa de diárias, e só então pergunta os dias
-    if (falta?.datas && pedido!.mes) {
+    if (apresentar) {
+      const nomeMes = pedido!.mes ? MESES[+pedido!.mes.slice(5) - 1] : null;
+      const ag = await (pedido!.mes ? agendaDoMes(sb, pedido!.mes, casas || [], pedido!.hospedes) : proximasLivres(sb, casas || [], pedido!.hospedes))
+        .catch(err => { console.error('agenda das três casas', err); return null; });
+      texto = textoTresCasas(casas || [], ag, { mes: nomeMes, hospedes: pedido!.hospedes });
+    } else if (falta?.datas && pedido!.mes) {
       const alvo = (casas || []).filter((c: any) => pedido!.casa === 'qualquer' || c.id === pedido!.casa);
       let ag = await agendaDoMes(sb, pedido!.mes, alvo, pedido!.hospedes).catch(err => { console.error('agenda do mês', err); return null; });
       // A casa pedida não tem (ou não cabe): mostra as outras também
@@ -347,7 +359,7 @@ async function decidir(sb: SB, e: Entrada, conversa: any, deal_id: string, msgId
     patch.proxima_acao = 'Acompanhar: o robô respondeu uma dúvida';
     patch.data_proxima_acao = addDays(hoje(), 1);
   } else {
-    patch.proxima_acao = falta?.confirmar ? 'Acompanhar: o robô pediu para confirmar as datas'
+    patch.proxima_acao = apresentar ? 'Acompanhar: o robô apresentou as 3 casas' : falta?.confirmar ? 'Acompanhar: o robô pediu para confirmar as datas'
       : falta && !falta.datas && !falta.saida ? 'Acompanhar: o robô perguntou quantas pessoas' : 'Acompanhar: o robô pediu as datas';
     patch.data_proxima_acao = addDays(hoje(), 1);
   }
@@ -502,7 +514,9 @@ const ultimasDoCliente = (historico: any[]) => historico.slice(historico.findLas
 async function historicoConversa(sb: SB, wa_id: string) {
   const { data } = await sb.from('wa_messages').select('autor,tipo,texto,enviado_em,extracao').eq('wa_id', wa_id).order('enviado_em', { ascending: false }).limit(15);
   // O PDF da apresentação não é fala do robô: fora do histórico, a última resposta dele continua sendo o texto
-  return (data || []).filter((m: any) => m.texto && !(m.autor === 'robo' && m.tipo === 'document')).slice(0, 12).reverse();
+  // Frase pronta do anúncio: a casa citada nela não é escolha do cliente (anuncio.ts)
+  return (data || []).filter((m: any) => m.texto && !(m.autor === 'robo' && m.tipo === 'document')).slice(0, 12).reverse()
+    .map((m: any) => (m.autor === 'cliente' ? { ...m, texto: semCasaDoAnuncio(m.texto) } : m));
 }
 
 // Outra mensagem do cliente, ainda sem resposta decidida, chegou depois desta (mesmo segundo: desempata pelo id)
@@ -753,6 +767,7 @@ Classifique a ÚLTIMA mensagem do cliente, usando as anteriores como contexto. O
 - Mensagem que cita uma casa ou um mês querendo se hospedar ("quero a Casa Azul em janeiro", mesmo com datas ou pessoas em branco: "Datas: ___") é "disponibilidade_preco", nunca "saudacao".
 - "saudacao": só cumprimenta ou chama ("oi", "olá", "bom dia", "tudo bem?", "?", "alguém aí?") ou pede informações de forma genérica ("queria informações sobre as casas"), sem pergunta concreta.
 - "duvida": pergunta sobre as casas, regras, localização, horários, pets ou comodidades que as INFORMAÇÕES DAS CASAS abaixo respondem por completo.
+- Pedido de fotos, vídeos ou apresentação das casas é "duvida", nunca pergunta_claudio. resposta, se ele disse de qual casa: "Claro! As fotos estão na apresentação em PDF, aqui na conversa, e no nosso site: https://clau219.github.io/casas-pipa/"; se não disse: "Claro! As fotos das três estão no nosso site: https://clau219.github.io/casas-pipa/ Se gostar mais de alguma, me diz qual que eu te mando a apresentação completa."
 - "agradecimento": só agradece, concorda, se despede ou diz que vai pensar / falar com alguém e depois retorna ("obrigado", "ok, valeu", "show", "vou ver com minha esposa e te falo", "👍"), sem pergunta nem dado novo. Se junto vier pergunta ou dado (datas, pessoas, casa), use o assunto dela.
 - "outro": qualquer outra coisa (dúvida que as informações não respondem, reclamação, pedido especial, conversa).
 
@@ -763,7 +778,7 @@ perguntas: as perguntas da mensagem atual do cliente que as INFORMAÇÕES DAS CA
 casa: a casa citada pelo nome na última mensagem ou antes na conversa (se o cliente não mudou de ideia), ou "qualquer". hospedes: total de pessoas (adultos + crianças) considerando a conversa toda: se o cliente disse antes ("somos 6") e não mudou, repita; nulo só se nunca disse.
 pets: quantos animais de estimação vão junto, considerando a conversa toda ("levo um cachorrinho" = 1, "dois cachorros" = 2, "não vamos levar pet" = 0); nulo se o cliente nunca falou de pet. Se perguntou se pode levar sem dizer quantos, 1.
 resumo: até 8 palavras para o card, ex.: "Vaga 20-23/11, 6 pessoas, Casa Azul".
-pergunta_claudio: se a ÚLTIMA mensagem do cliente traz uma pergunta ou pedido que só o dono (Claudio) pode decidir ou informar, escreva-a aqui, curta e em 3ª pessoa (ex.: "Pede desconto para 5 noites", "Quer levar um cachorro grande", "Quer fazer check-in às 8h", "Quer pagar por Pix fora do Airbnb"). Entram: desconto ou negociação de preço; pet, festa, evento ou visita quando as informações das casas não respondem; check-in antecipado ou checkout tardio; forma de pagamento diferente do Pix do sinal (cartão, parcelado); qualquer informação das casas que não está abaixo. Se a mesma mensagem também traz datas ou número de pessoas para a reserva, use assunto "disponibilidade_preco" e preencha pergunta_claudio. NÃO entram: vaga, valor ou total da estadia, com ou sem pet e com qualquer número de pessoas (o sistema calcula); o que o próprio cliente responde (datas, pessoas, casa), o que as informações das casas respondem, cumprimentos, agradecimentos e conversa. Senão, nulo.
+pergunta_claudio: se a ÚLTIMA mensagem do cliente traz uma pergunta ou pedido que só o dono (Claudio) pode decidir ou informar, escreva-a aqui, curta e em 3ª pessoa (ex.: "Pede desconto para 5 noites", "Quer levar um cachorro grande", "Quer fazer check-in às 8h", "Quer pagar por Pix fora do Airbnb"). Entram: desconto ou negociação de preço; pet, festa, evento ou visita quando as informações das casas não respondem; check-in antecipado ou checkout tardio; forma de pagamento diferente do Pix do sinal (cartão, parcelado); qualquer informação das casas que não está abaixo. Se a mesma mensagem também traz datas ou número de pessoas para a reserva, use assunto "disponibilidade_preco" e preencha pergunta_claudio. NÃO entram: pedido de fotos, vídeos ou apresentação; vaga, valor ou total da estadia, com ou sem pet e com qualquer número de pessoas (o sistema calcula); o que o próprio cliente responde (datas, pessoas, casa), o que as informações das casas respondem, cumprimentos, agradecimentos e conversa. Senão, nulo.
 resposta: quando assunto = "agradecimento": uma frase curta e calorosa, como uma pessoa responderia no WhatsApp (ex.: "Imagina! Fico à disposição 😊", "Claro, sem pressa! Qualquer dúvida é só chamar"), sem números, valores, datas nem promessas.
 Quando assunto = "duvida": a resposta para o cliente, em português do Brasil, curta e cordial, como uma pessoa da equipe no WhatsApp, no tom de quem já está conversando (sem "Olá"), usando SOMENTE fatos das informações das casas, sem inventar nem prometer nada além delas. Nunca escreva campos para preencher (colchetes, chaves, "XX", "nome do cliente"): o texto vai pronto para o cliente. Quando perguntas não está vazia (com qualquer assunto): responda aqui só essas perguntas, do mesmo jeito, sem dizer que falta informação para as outras, sem falar de vaga nem do preço da estadia. Nos outros casos, nulo.
 resumo, quando assunto = "agradecimento": o que o cliente disse, ex.: "Agradeceu", "Vai falar com a esposa".
